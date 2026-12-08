@@ -10,6 +10,16 @@ export interface WebhookHandlerOutcome {
   retryable?: boolean;
 }
 
+export interface WebhookIdempotencyResult {
+  skipped: boolean;
+  retryable?: boolean;
+  /**
+   * Another delivery of this webhook is still running. Do not run the handler
+   * and do not delete its lock; ask Shopify to retry.
+   */
+  inProgress?: boolean;
+}
+
 function isUniqueConstraintError(err: unknown): boolean {
   return (
     typeof err === "object" &&
@@ -28,7 +38,7 @@ export async function withWebhookIdempotency(
   shop: string,
   topic: string,
   handler: () => Promise<WebhookHandlerOutcome | void>,
-): Promise<{ skipped: boolean; retryable?: boolean }> {
+): Promise<WebhookIdempotencyResult> {
   if (!webhookId) {
     const res = await handler();
     return { skipped: false, retryable: res?.retryable };
@@ -62,7 +72,9 @@ export async function withWebhookIdempotency(
 
     const ageMs = Date.now() - existing.updatedAt.getTime();
     if (ageMs < STALE_PROCESSING_MS) {
-      return { skipped: true };
+      // Shopify times out after about 5 seconds and retries. Acknowledging that
+      // retry with 200 would stop further retries even if this attempt later fails.
+      return { skipped: false, inProgress: true };
     }
 
     // Reclaim stale PROCESSING lock atomically
@@ -106,4 +118,23 @@ export async function withWebhookIdempotency(
       .catch(() => undefined);
     throw err;
   }
+}
+
+/**
+ * Map an idempotency result to the HTTP response Shopify should see.
+ * In-progress and retryable outcomes are 503 so Shopify retries; a completed duplicate is 200.
+ */
+export function webhookOutcomeToResponse(
+  outcome: WebhookIdempotencyResult,
+): Response {
+  if (outcome.inProgress) {
+    return new Response("Still processing", { status: 503 });
+  }
+  if (outcome.retryable) {
+    return new Response("Retry needed", { status: 503 });
+  }
+  if (outcome.skipped) {
+    return new Response("Already processed", { status: 200 });
+  }
+  return new Response("OK", { status: 200 });
 }

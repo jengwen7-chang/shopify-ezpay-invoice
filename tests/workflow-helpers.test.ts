@@ -81,7 +81,10 @@ import {
   checkRateLimit,
   resetRateLimitBuckets,
 } from "../app/services/rate-limit.server";
-import { withWebhookIdempotency } from "../app/services/webhook-idempotency.server";
+import {
+  webhookOutcomeToResponse,
+  withWebhookIdempotency,
+} from "../app/services/webhook-idempotency.server";
 
 describe("workflow helpers, idempotency & rate limiting", () => {
   beforeEach(() => {
@@ -152,6 +155,46 @@ describe("workflow helpers, idempotency & rate limiting", () => {
     );
     expect(fourth).toEqual({ skipped: true });
     expect(calls).toBe(3);
+  });
+
+  it("does not acknowledge a duplicate webhook while the first delivery is still processing", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const first = withWebhookIdempotency(
+      "wh-inflight",
+      "test.myshopify.com",
+      "ORDERS_PAID",
+      async () => {
+        await gate;
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(webhookStore.has("wh-inflight")).toBe(true);
+    });
+
+    const duplicate = await withWebhookIdempotency(
+      "wh-inflight",
+      "test.myshopify.com",
+      "ORDERS_PAID",
+      async () => {
+        throw new Error("duplicate should not run");
+      },
+    );
+
+    expect(duplicate).toEqual({ skipped: false, inProgress: true });
+    expect(webhookOutcomeToResponse(duplicate).status).toBe(503);
+    expect(webhookStore.get("wh-inflight")?.status).toBe("PROCESSING");
+
+    release();
+    await expect(first).resolves.toEqual({ skipped: false });
+    expect(webhookStore.get("wh-inflight")?.status).toBe("COMPLETED");
+    expect(
+      webhookOutcomeToResponse({ skipped: true }).status,
+    ).toBe(200);
   });
 
   it("enforces sliding-window rate limits", () => {

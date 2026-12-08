@@ -85,6 +85,63 @@ function enforceCheckCodeValidity<T>(
 }
 
 /**
+ * Invoice issue / touch / search responses always include CheckCode (PDF 附件二).
+ * A SUCCESS body that omits it cannot be authenticated, so it is rejected.
+ */
+function applyInvoiceCheckCode<
+  T extends {
+    CheckCode?: string;
+    InvoiceTransNo?: string;
+    MerchantID?: string;
+    MerchantOrderNo?: string;
+    RandomNum?: string;
+    TotalAmt?: string | number;
+  },
+>(
+  res: EzPayApiResponse<T>,
+  hashKey: string,
+  hashIv: string,
+  merchantId: string,
+): EzPayApiResponse<T> {
+  if (res.status !== "SUCCESS" || !res.result) {
+    return res;
+  }
+
+  const result = res.result;
+  const totalAmt = result.TotalAmt;
+  const canVerify = Boolean(
+    result.CheckCode &&
+      result.InvoiceTransNo &&
+      result.MerchantOrderNo &&
+      result.RandomNum &&
+      totalAmt !== undefined &&
+      totalAmt !== null &&
+      String(totalAmt) !== "",
+  );
+
+  if (!canVerify || !result.CheckCode) {
+    return enforceCheckCodeValidity({ ...res, checkCodeValid: false });
+  }
+
+  const expected = computeInvoiceCheckCode(
+    {
+      InvoiceTransNo: String(result.InvoiceTransNo),
+      MerchantID: result.MerchantID || merchantId,
+      MerchantOrderNo: String(result.MerchantOrderNo),
+      RandomNum: String(result.RandomNum),
+      TotalAmt: totalAmt as string | number,
+    },
+    hashKey,
+    hashIv,
+  );
+
+  return enforceCheckCodeValidity({
+    ...res,
+    checkCodeValid: verifyHashEqual(expected, result.CheckCode),
+  });
+}
+
+/**
  * Official-spec HTTP client for ezPay E-Invoice API (`EZP_INVI_1.2.2` + `EZP_BDV_1.0.0` + `EZP_Mail_1.0.1`).
  */
 export class EzPayClient {
@@ -224,27 +281,12 @@ export class EzPayClient {
       payload,
     );
 
-    if (
-      res.status === "SUCCESS" &&
-      res.result?.CheckCode &&
-      res.result.InvoiceTransNo &&
-      res.result.RandomNum
-    ) {
-      const expected = computeInvoiceCheckCode(
-        {
-          InvoiceTransNo: res.result.InvoiceTransNo,
-          MerchantID: res.result.MerchantID || this.config.merchantId,
-          MerchantOrderNo: res.result.MerchantOrderNo,
-          RandomNum: res.result.RandomNum,
-          TotalAmt: res.result.TotalAmt,
-        },
-        this.config.hashKey,
-        this.config.hashIv,
-      );
-      res.checkCodeValid = verifyHashEqual(expected, res.result.CheckCode);
-    }
-
-    return enforceCheckCodeValidity(res);
+    return applyInvoiceCheckCode(
+      res,
+      this.config.hashKey,
+      this.config.hashIv,
+      this.config.merchantId,
+    );
   }
 
   /**
@@ -266,27 +308,12 @@ export class EzPayClient {
       },
     );
 
-    if (
-      res.status === "SUCCESS" &&
-      res.result?.CheckCode &&
-      res.result.InvoiceTransNo &&
-      res.result.RandomNum
-    ) {
-      const expected = computeInvoiceCheckCode(
-        {
-          InvoiceTransNo: res.result.InvoiceTransNo,
-          MerchantID: res.result.MerchantID || this.config.merchantId,
-          MerchantOrderNo: res.result.MerchantOrderNo,
-          RandomNum: res.result.RandomNum,
-          TotalAmt: res.result.TotalAmt,
-        },
-        this.config.hashKey,
-        this.config.hashIv,
-      );
-      res.checkCodeValid = verifyHashEqual(expected, res.result.CheckCode);
-    }
-
-    return enforceCheckCodeValidity(res);
+    return applyInvoiceCheckCode(
+      res,
+      this.config.hashKey,
+      this.config.hashIv,
+      this.config.merchantId,
+    );
   }
 
   /**
@@ -383,27 +410,12 @@ export class EzPayClient {
       },
     );
 
-    if (
-      res.status === "SUCCESS" &&
-      res.result?.CheckCode &&
-      res.result.InvoiceTransNo &&
-      res.result.RandomNum
-    ) {
-      const expected = computeInvoiceCheckCode(
-        {
-          InvoiceTransNo: res.result.InvoiceTransNo,
-          MerchantID: res.result.MerchantID || this.config.merchantId,
-          MerchantOrderNo: res.result.MerchantOrderNo,
-          RandomNum: res.result.RandomNum,
-          TotalAmt: res.result.TotalAmt,
-        },
-        this.config.hashKey,
-        this.config.hashIv,
-      );
-      res.checkCodeValid = verifyHashEqual(expected, res.result.CheckCode);
-    }
-
-    return enforceCheckCodeValidity(res);
+    return applyInvoiceCheckCode(
+      res,
+      this.config.hashKey,
+      this.config.hashIv,
+      this.config.merchantId,
+    );
   }
 
   /**
@@ -535,26 +547,36 @@ export class EzPayClient {
       };
     }
 
-    let checkCodeValid: boolean | undefined;
-    if (parsed.CheckCode) {
-      const expected = computeBdvResponseCheckCode(
-        parsed.Result,
-        this.config.hashKey,
-        this.config.hashIv,
-      );
-      checkCodeValid = verifyHashEqual(expected, parsed.CheckCode);
-      if (!checkCodeValid) {
-        return {
-          status: "CHECKCODE_MISMATCH",
-          message,
-          rawStatus: status,
-          rawText,
-          result: null,
-          checkCodeValid: false,
-          errorDescription:
-            "ezPay BDV 回應簽章 (CheckCode) 驗證失敗，拒絕解密回應資料",
-        };
-      }
+    if (!parsed.CheckCode) {
+      return {
+        status: "CHECKCODE_MISMATCH",
+        message,
+        rawStatus: status,
+        rawText,
+        result: null,
+        checkCodeValid: false,
+        errorDescription:
+          "ezPay BDV 回應缺少簽章 (CheckCode)，拒絕解密回應資料",
+      };
+    }
+
+    const expected = computeBdvResponseCheckCode(
+      parsed.Result,
+      this.config.hashKey,
+      this.config.hashIv,
+    );
+    const checkCodeValid = verifyHashEqual(expected, parsed.CheckCode);
+    if (!checkCodeValid) {
+      return {
+        status: "CHECKCODE_MISMATCH",
+        message,
+        rawStatus: status,
+        rawText,
+        result: null,
+        checkCodeValid: false,
+        errorDescription:
+          "ezPay BDV 回應簽章 (CheckCode) 驗證失敗，拒絕解密回應資料",
+      };
     }
 
     const decryptedQuery = aesDecryptEzPay(

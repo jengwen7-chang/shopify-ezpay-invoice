@@ -1,6 +1,7 @@
 import prisma from "~/db.server";
 import { decryptSecret, encryptSecret } from "./crypto-store.server";
 import type { EzPayConfig, EzPayEnvironment } from "./ezpay/types";
+import { credentialAvailability } from "./settings-form";
 
 export interface ShopSettingsView {
   shop: string;
@@ -47,21 +48,15 @@ export async function getOrCreateShopSettings(shop: string) {
 
 export async function getShopSettingsView(shop: string): Promise<ShopSettingsView> {
   const record = await getOrCreateShopSettings(shop);
-  const envFallbackUsed =
-    !record.ezpayMerchantId && Boolean(process.env.EZPAY_MERCHANT_ID);
+  const credentials = credentialAvailability(record, process.env);
 
   return {
     shop: record.shop,
     ezpayEnvironment:
       record.ezpayEnvironment === "production" ? "production" : "sandbox",
-    ezpayMerchantId:
-      record.ezpayMerchantId || process.env.EZPAY_MERCHANT_ID?.trim() || "",
-    hasHashKey:
-      Boolean(record.ezpayHashKeyEnc) ||
-      (envFallbackUsed && Boolean(process.env.EZPAY_HASH_KEY)),
-    hasHashIv:
-      Boolean(record.ezpayHashIvEnc) ||
-      (envFallbackUsed && Boolean(process.env.EZPAY_HASH_IV)),
+    ezpayMerchantId: credentials.ezpayMerchantId,
+    hasHashKey: credentials.hasHashKey,
+    hasHashIv: credentials.hasHashIv,
     autoIssueTrigger: record.autoIssueTrigger,
     issueMode: record.issueMode,
     scheduleDays: record.scheduleDays,
