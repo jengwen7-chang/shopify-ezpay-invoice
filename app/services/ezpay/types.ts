@@ -244,5 +244,10 @@ export const EZPAY_ERROR_MESSAGES: Record<string, string> = {
 };
 
 export function getEzPayErrorDescription(status: string, fallbackMessage?: string): string {
-  return EZPAY_ERROR_MESSAGES[status] ?? fallbackMessage ?? status;
+  const mapped = EZPAY_ERROR_MESSAGES[status];
+  const detail = fallbackMessage?.trim();
+  if (mapped && detail && detail !== mapped) {
+    return `${mapped}（平台訊息：${detail}）`;
+  }
+  return mapped ?? detail ?? status;
 }

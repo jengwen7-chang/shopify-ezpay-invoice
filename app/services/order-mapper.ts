@@ -455,7 +455,10 @@ export function mapShopifyOrderToEzPayIssue(
   let carrierNum = "";
   let loveCode = "";
   let printFlag: "Y" | "N" = "N";
-  let kioskPrintFlag: "" | "1" = "";
+  // Convenience-store kiosk printing needs its own ezPay contract.
+// The test merchant rejects KioskPrintFlag=1 with INV90005, so leave it off
+// unless a future setting opts in. Member carrier (type 2) does not need it.
+let kioskPrintFlag: "" | "1" = "";
 
   if (parsedAttrs.invoiceType === "company") {
     const ubnCheck = validateTaiwanUbn(parsedAttrs.buyerUbn);
@@ -522,7 +525,6 @@ export function mapShopifyOrderToEzPayIssue(
         carrierType = "2";
         carrierNum = (parsedAttrs.carrierNum || order.email).trim().slice(0, 50);
         printFlag = "N";
-        kioskPrintFlag = "1";
       } else {
         printFlag = "Y";
       }
@@ -536,7 +538,6 @@ export function mapShopifyOrderToEzPayIssue(
         carrierType = "2";
         carrierNum = order.email.slice(0, 50);
         printFlag = "N";
-        kioskPrintFlag = "1";
       } else {
         printFlag = "Y";
       }

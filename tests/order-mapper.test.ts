@@ -168,6 +168,8 @@ describe("order-mapper", () => {
       "SH5912345678904",
     );
     expect(waitMapped.status).toBe("0");
+    expect(waitMapped.carrierType).toBe("2");
+    expect(waitMapped.kioskPrintFlag).toBe("");
 
     const scheduledMapped = mapShopifyOrderToEzPayIssue(
       order,

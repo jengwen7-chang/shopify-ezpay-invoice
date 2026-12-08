@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { getAllowedActionOrigins } from "../app/allowed-action-origins";
-import { settingsCredentialError } from "../app/services/settings-form";
+import { getEzPayErrorDescription } from "../app/services/ezpay/types";
+import {
+  credentialAvailability,
+  settingsCredentialError,
+} from "../app/services/settings-form";
 
 vi.mock("~/shopify.server", () => ({
   authenticate: {
@@ -108,6 +112,42 @@ describe("settings form messages", () => {
     expect(response).toMatchObject({ ok: false });
     expect(String((response as { message: string }).message)).toMatch(/HashKey/);
     expect(upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("env key fallback banner", () => {
+  it("stays configured when the merchant id is saved but secrets stay in env", () => {
+    const flags = credentialAvailability(
+      {
+        ezpayMerchantId: "32059798",
+        ezpayHashKeyEnc: "",
+        ezpayHashIvEnc: "",
+      },
+      {
+        EZPAY_MERCHANT_ID: "32059798",
+        EZPAY_HASH_KEY: "k".repeat(32),
+        EZPAY_HASH_IV: "i".repeat(16),
+      },
+    );
+    expect(flags.configured).toBe(true);
+    expect(flags.hasHashKey).toBe(true);
+    expect(flags.hasHashIv).toBe(true);
+  });
+
+  it("is not configured when neither the database nor env has keys", () => {
+    const flags = credentialAvailability(
+      { ezpayMerchantId: "", ezpayHashKeyEnc: "", ezpayHashIvEnc: "" },
+      {},
+    );
+    expect(flags.configured).toBe(false);
+  });
+});
+
+describe("ezPay error text", () => {
+  it("keeps the platform's more specific INV90005 message", () => {
+    expect(getEzPayErrorDescription("INV90005", "期間內無Kiosk可用合約")).toContain(
+      "期間內無Kiosk可用合約",
+    );
   });
 });
 
