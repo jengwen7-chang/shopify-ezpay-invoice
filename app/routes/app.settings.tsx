@@ -14,6 +14,7 @@ import {
   Text,
   TextField,
 } from "@shopify/polaris";
+import { settingsCredentialError } from "~/services/settings-form";
 import {
   getShopSettingsView,
   saveShopSettings,
@@ -27,49 +28,58 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
-  const formData = await request.formData();
+  try {
+    const { session } = await authenticate.admin(request);
+    const formData = await request.formData();
 
-  const ezpayEnvironment =
-    formData.get("ezpayEnvironment") === "production"
-      ? "production"
-      : "sandbox";
-  const ezpayMerchantId = String(formData.get("ezpayMerchantId") ?? "").trim();
-  const ezpayHashKey = String(formData.get("ezpayHashKey") ?? "").trim();
-  const ezpayHashIv = String(formData.get("ezpayHashIv") ?? "").trim();
+    const ezpayEnvironment =
+      formData.get("ezpayEnvironment") === "production"
+        ? "production"
+        : "sandbox";
+    const ezpayMerchantId = String(formData.get("ezpayMerchantId") ?? "").trim();
+    const ezpayHashKey = String(formData.get("ezpayHashKey") ?? "").trim();
+    const ezpayHashIv = String(formData.get("ezpayHashIv") ?? "").trim();
 
-  if (ezpayHashKey && Buffer.byteLength(ezpayHashKey, "utf8") !== 32) {
+    const credentialError = settingsCredentialError(ezpayHashKey, ezpayHashIv);
+    if (credentialError) {
+      return { ok: false as const, message: credentialError };
+    }
+
+    await saveShopSettings(session.shop, {
+      ezpayEnvironment,
+      ezpayMerchantId,
+      ezpayHashKey: ezpayHashKey || undefined,
+      ezpayHashIv: ezpayHashIv || undefined,
+      autoIssueTrigger: String(formData.get("autoIssueTrigger") ?? "orders_paid"),
+      issueMode: String(formData.get("issueMode") ?? "immediate"),
+      scheduleDays: Number(formData.get("scheduleDays") ?? 7),
+      autoVoidOnCancel: formData.get("autoVoidOnCancel") === "true",
+      autoAllowanceOnRefund: formData.get("autoAllowanceOnRefund") === "true",
+      defaultTaxType: String(formData.get("defaultTaxType") ?? "1"),
+      defaultTaxRate: Number(formData.get("defaultTaxRate") ?? 5),
+      defaultB2cCarrierMode: String(
+        formData.get("defaultB2cCarrierMode") ?? "ezpay_member",
+      ),
+      enableBarcodeVerify: formData.get("enableBarcodeVerify") === "true",
+    });
+
+    const keptExistingKeys = ezpayHashKey.length === 0 && ezpayHashIv.length === 0;
     return {
-      ok: false,
-      message: "HashKey 長度必須為 32 bytes（請確認 ezPay 後台 API 串接設定）",
+      ok: true as const,
+      message: keptExistingKeys
+        ? "設定已儲存。HashKey / HashIV 留空，沿用目前已保存的金鑰。"
+        : "設定已儲存並加密保存 HashKey / HashIV",
+    };
+  } catch (error) {
+    // Shopify auth throws a Response (redirect / re-auth). Let that through.
+    if (error instanceof Response) {
+      throw error;
+    }
+    return {
+      ok: false as const,
+      message: error instanceof Error ? error.message : "設定儲存失敗",
     };
   }
-  if (ezpayHashIv && Buffer.byteLength(ezpayHashIv, "utf8") !== 16) {
-    return {
-      ok: false,
-      message: "HashIV 長度必須為 16 bytes（請確認 ezPay 後台 API 串接設定）",
-    };
-  }
-
-  await saveShopSettings(session.shop, {
-    ezpayEnvironment,
-    ezpayMerchantId,
-    ezpayHashKey: ezpayHashKey || undefined,
-    ezpayHashIv: ezpayHashIv || undefined,
-    autoIssueTrigger: String(formData.get("autoIssueTrigger") ?? "orders_paid"),
-    issueMode: String(formData.get("issueMode") ?? "immediate"),
-    scheduleDays: Number(formData.get("scheduleDays") ?? 7),
-    autoVoidOnCancel: formData.get("autoVoidOnCancel") === "true",
-    autoAllowanceOnRefund: formData.get("autoAllowanceOnRefund") === "true",
-    defaultTaxType: String(formData.get("defaultTaxType") ?? "1"),
-    defaultTaxRate: Number(formData.get("defaultTaxRate") ?? 5),
-    defaultB2cCarrierMode: String(
-      formData.get("defaultB2cCarrierMode") ?? "ezpay_member",
-    ),
-    enableBarcodeVerify: formData.get("enableBarcodeVerify") === "true",
-  });
-
-  return { ok: true, message: "設定已儲存並加密保存 HashKey / HashIV" };
 };
 
 export default function SettingsPage() {
