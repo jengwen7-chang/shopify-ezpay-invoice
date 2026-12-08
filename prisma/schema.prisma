@@ -2,6 +2,9 @@ generator client {
   provider = "prisma-client-js"
 }
 
+// Default is SQLite so `npm run setup` works on a fresh clone.
+// For Postgres, change provider to "postgresql", set DATABASE_URL, then
+// run `npx prisma db push`. Prisma does not switch engines from the URL alone.
 datasource db {
   provider = "sqlite"
   url      = env("DATABASE_URL")

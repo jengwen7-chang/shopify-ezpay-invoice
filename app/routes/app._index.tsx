@@ -72,9 +72,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   );
 
   return {
-    configured: Boolean(
-      settings.ezpayMerchantId && settings.hasHashKey && settings.hasHashIv,
-    ),
+    configured: settings.configured,
     environment: settings.ezpayEnvironment,
     statusFilter,
     queryText,

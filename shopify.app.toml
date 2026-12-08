@@ -1,5 +1,7 @@
 # Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
 
+# Run `shopify app config link` to fill client_id for your own app.
+# Do not commit a real client id. shopify.app.toml.example is the same template.
 client_id = "YOUR_SHOPIFY_CLIENT_ID"
 name = "ezPay 電子發票"
 application_url = "https://example.com"
@@ -10,7 +12,8 @@ automatically_update_urls_on_dev = true
 dev_store_url = "your-dev-store.myshopify.com"
 
 [access_scopes]
-scopes = "read_orders,write_orders"
+# write_app_proxy is required because this app registers an app proxy.
+scopes = "read_orders,write_orders,write_app_proxy"
 
 [auth]
 redirect_urls = [

@@ -3,13 +3,14 @@ import { getAllowedActionOrigins } from "../app/allowed-action-origins";
 import { getEzPayErrorDescription } from "../app/services/ezpay/types";
 import {
   credentialAvailability,
+  selectCredentialSource,
   settingsCredentialError,
 } from "../app/services/settings-form";
 
 vi.mock("~/shopify.server", () => ({
   authenticate: {
     admin: vi.fn(async () => ({
-      session: { shop: "ezpay-invoice-dev.myshopify.com" },
+      session: { shop: "example.myshopify.com" },
     })),
   },
 }));
@@ -20,7 +21,7 @@ vi.mock("~/db.server", () => ({
   default: {
     shopSettings: {
       findUnique: vi.fn(async () => ({
-        shop: "ezpay-invoice-dev.myshopify.com",
+        shop: "example.myshopify.com",
         ezpayEnvironment: "sandbox",
         ezpayMerchantId: "",
         ezpayHashKeyEnc: "",
@@ -46,7 +47,7 @@ describe("settings form messages", () => {
     const { action } = await import("../app/routes/app.settings");
     const body = new URLSearchParams({
       ezpayEnvironment: "sandbox",
-      ezpayMerchantId: "32059798",
+      ezpayMerchantId: "3622183",
       ezpayHashKey: "",
       ezpayHashIv: "",
       autoIssueTrigger: "orders_paid",
@@ -67,14 +68,16 @@ describe("settings form messages", () => {
       }),
       params: {},
       context: {},
-    });
+    } as never);
 
     expect(response).toMatchObject({
       ok: true,
       message: expect.stringContaining("留空"),
     });
     expect(upsert).toHaveBeenCalledTimes(1);
-    const saved = upsert.mock.calls[0][0].update;
+    const saved = (
+      upsert.mock.calls as unknown as Array<[{ update: Record<string, unknown> }]>
+    )[0][0].update;
     expect(saved.autoVoidOnCancel).toBe(true);
     expect(saved.autoAllowanceOnRefund).toBe(true);
     expect(saved.ezpayHashKeyEnc).toBe("");
@@ -86,7 +89,7 @@ describe("settings form messages", () => {
     const { action } = await import("../app/routes/app.settings");
     const body = new URLSearchParams({
       ezpayEnvironment: "sandbox",
-      ezpayMerchantId: "32059798",
+      ezpayMerchantId: "3622183",
       ezpayHashKey: "nope",
       ezpayHashIv: "",
       autoIssueTrigger: "orders_paid",
@@ -107,7 +110,7 @@ describe("settings form messages", () => {
       }),
       params: {},
       context: {},
-    });
+    } as never);
 
     expect(response).toMatchObject({ ok: false });
     expect(String((response as { message: string }).message)).toMatch(/HashKey/);
@@ -115,29 +118,60 @@ describe("settings form messages", () => {
   });
 });
 
-describe("env key fallback banner", () => {
-  it("stays configured when the merchant id is saved but secrets stay in env", () => {
-    const flags = credentialAvailability(
-      {
-        ezpayMerchantId: "32059798",
-        ezpayHashKeyEnc: "",
-        ezpayHashIvEnc: "",
-      },
-      {
-        EZPAY_MERCHANT_ID: "32059798",
-        EZPAY_HASH_KEY: "k".repeat(32),
-        EZPAY_HASH_IV: "i".repeat(16),
-      },
-    );
+describe("per-shop ezPay credentials", () => {
+  const envKeys = {
+    EZPAY_MERCHANT_ID: "3622183",
+    EZPAY_HASH_KEY: "k".repeat(32),
+    EZPAY_HASH_IV: "i".repeat(16),
+  };
+  const savedIdOnly = {
+    ezpayMerchantId: "3622183",
+    ezpayHashKeyEnc: "",
+    ezpayHashIvEnc: "",
+  };
+
+  it("ignores env keys unless single-store mode is on", () => {
+    const flags = credentialAvailability(savedIdOnly, envKeys);
+    expect(flags.configured).toBe(false);
+    expect(flags.source).toBeNull();
+    expect(selectCredentialSource(savedIdOnly, envKeys)).toBeNull();
+    expect(
+      selectCredentialSource(savedIdOnly, {
+        ...envKeys,
+        EZPAY_SINGLE_STORE_MODE: "false",
+      }),
+    ).toBeNull();
+  });
+
+  it("uses env keys only when EZPAY_SINGLE_STORE_MODE=true", () => {
+    const env = { ...envKeys, EZPAY_SINGLE_STORE_MODE: "true" };
+    const flags = credentialAvailability(savedIdOnly, env);
     expect(flags.configured).toBe(true);
-    expect(flags.hasHashKey).toBe(true);
-    expect(flags.hasHashIv).toBe(true);
+    expect(flags.hasHashKey).toBe(false);
+    expect(flags.hasHashIv).toBe(false);
+    expect(flags.source).toBe("single-store-env");
+    expect(selectCredentialSource(savedIdOnly, env)).toBe("single-store-env");
+  });
+
+  it("prefers a complete database record over single-store env keys", () => {
+    const record = {
+      ezpayMerchantId: "3622183",
+      ezpayHashKeyEnc: "enc-key",
+      ezpayHashIvEnc: "enc-iv",
+    };
+    expect(
+      selectCredentialSource(record, {
+        ...envKeys,
+        EZPAY_SINGLE_STORE_MODE: "true",
+      }),
+    ).toBe("database");
+    expect(credentialAvailability(record, {}).configured).toBe(true);
   });
 
   it("is not configured when neither the database nor env has keys", () => {
     const flags = credentialAvailability(
       { ezpayMerchantId: "", ezpayHashKeyEnc: "", ezpayHashIvEnc: "" },
-      {},
+      { EZPAY_SINGLE_STORE_MODE: "true" },
     );
     expect(flags.configured).toBe(false);
   });
@@ -154,11 +188,11 @@ describe("ezPay error text", () => {
 describe("embedded admin action origins", () => {
   it("allows Shopify admin and the dev tunnel host", () => {
     const origins = getAllowedActionOrigins({
-      SHOPIFY_APP_URL: "https://travelling-turn-flexible-need.trycloudflare.com",
+      SHOPIFY_APP_URL: "https://dev-tunnel.example.com",
     });
     expect(origins).toContain("admin.shopify.com");
     expect(origins).toContain("*.myshopify.com");
     expect(origins).toContain("*.trycloudflare.com");
-    expect(origins).toContain("travelling-turn-flexible-need.trycloudflare.com");
+    expect(origins).toContain("dev-tunnel.example.com");
   });
 });
