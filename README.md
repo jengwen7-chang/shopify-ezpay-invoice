@@ -4,6 +4,88 @@
 
 這個儲存庫不是一套已經上線、給所有人共用的正式服務。你要自己建立 Shopify App、自己找地方跑這個程式，並使用自己的 ezPay 帳號。
 
+給幫忙安裝的 AI 程式代理看的說明在 [AGENTS.md](AGENTS.md)。
+
+## 用 AI 助手安裝與設定（不懂程式也可以）
+
+你可以把這個儲存庫交給 Cursor、Claude Code、Codex 或 Grok Build 這類寫程式的 AI 助手。它能幫你下指令、改設定檔、看錯誤訊息。帳號、合約和金鑰必須你自己完成，不要把秘密貼進聊天。
+
+### AI 可以做的事
+
+- 複製這個專案、安裝套件、跑測試。
+- 執行 `shopify app dev`、`shopify app deploy`，以及 Docker、Fly.io、Render 的部署指令。
+- 說明錯誤、改主題以外的程式，並告訴你下一步該按哪裡。
+- 在你已經把金鑰放進 `.env` 或主機的秘密管理之後，幫你確認變數「有沒有填」，但不要把值印出來。
+
+### 只有你本人能做的事
+
+1. 註冊 [Shopify Partner](https://partners.shopify.com/) / Dev Dashboard，建立或選一間開發商店。
+2. 在終端機出現裝置登入網址時，用瀏覽器核准。AI 不能替你登入。
+3. 在 Dev Dashboard 打開 Protected customer data（受保護的顧客資料），至少核准你的開發商店。沒有這一步，訂單 webhook 訂不下去。
+4. 和 ezPay 簽約，並在後台「基本資料 → API 串接設定」取得 MerchantID、HashKey、HashIV。測試先用 `https://cinv.ezpay.com.tw`。
+5. 在 App 的「ezPay 設定」頁面自己貼上這三個值。不要貼到 AI 聊天。
+6. 若要正式給客人用，自己付主機費用（Fly.io、Render 或你自己的伺服器）。
+
+### 建議順序
+
+1. 你完成 Partner 帳號和開發商店。
+2. 把下面「本機開發」提示詞貼給 AI。它會安裝並啟動 `shopify app dev`。
+3. 你核准 CLI 登入，並在 Dev Dashboard 打開受保護顧客資料。
+4. 你向 ezPay 拿到測試金鑰，在 App 設定頁填入。先下一筆測試訂單。
+5. 確認測試站開得出發票後，再用「部署」提示詞把程式放到 Fly.io、Render 或 Docker。
+6. 你再執行一次 `shopify app deploy`（或請 AI 執行），把公開網址告訴 Shopify。
+
+### 安全規則
+
+- 不要把 HashKey、HashIV、Shopify API secret、存取權杖、`CREDENTIALS_ENCRYPTION_KEY`、商店前台密碼貼進 AI 聊天、issue 或 pull request。
+- 秘密只放在本機 `.env`，或主機的 secret manager（Fly secrets、Render environment）。`.env` 不要提交。
+- 先用 ezPay 測試站 `https://cinv.ezpay.com.tw`。正式站 `https://inv.ezpay.com.tw` 只在設定頁切換，而且要等你準備上線。
+- AI 改完檔案後，看一下它改了什麼再接受。`shopify.app.toml` 裡若出現你的 client id，不要提交。
+- 請 AI 不要把金鑰寫進測試、文件或紀錄。
+
+### 可複製的提示詞
+
+本機開發：
+
+```text
+請依照這個儲存庫的 README 和 AGENTS.md，幫我在本機跑起來。
+做這些事：npm install、複製 .env.example 成 .env、產生 CREDENTIALS_ENCRYPTION_KEY 寫進 .env（不要把值貼到聊天）、npm run setup、shopify app config link、shopify app dev。
+不要讀取或印出 HashKey、HashIV、Shopify secret。不要提交 shopify.app.toml。
+若 CLI 要我登入或開啟受保護顧客資料，停下來，用一般話告訴我要點哪裡。
+ezPay 請維持測試站 https://cinv.ezpay.com.tw。
+```
+
+部署到 Fly.io、Render 或 Docker：
+
+```text
+請依照 README 的部署章節，幫我把這個 App 放到公開 HTTPS。
+我選擇：Fly.io 或 Render 或只建 Docker image（我會補上我選哪一個）。
+用主機的 secret manager 設定 SHOPIFY_API_KEY、SHOPIFY_API_SECRET、SHOPIFY_APP_URL、SCOPES、CREDENTIALS_ENCRYPTION_KEY、DATABASE_URL。
+不要把秘密印出來，也不要寫進 git。
+資料庫先用 SQLite 掛在持久磁碟。完成後告訴我還要自己到 Shopify 執行或確認的步驟，包含 shopify app deploy。
+先不要切到 ezPay 正式站。
+```
+
+SQLite 改成 Postgres：
+
+```text
+請把這個專案從 SQLite 改成 Postgres。
+修改 prisma/schema.prisma 的 provider 為 postgresql，不要只改 DATABASE_URL。
+告訴我 DATABASE_URL 該設成什麼形式，但不要寫入真實密碼。
+然後說明我要在主機上執行的 npx prisma db push。
+不要提交含密碼的檔案。
+```
+
+常見 ezPay 與 webhook 問題：
+
+```text
+請只根據 README 和程式說明這幾個問題，不要連到正式站 inv.ezpay.com.tw：
+1. INV90005，平台訊息像是沒有 Kiosk 合約。預設不要送 KioskPrintFlag。
+2. CheckCode 失敗時，程式應該拒絕那次開立，不要當成成功。
+3. shopify app dev 的網址換了之後，webhook 沒有進來。請告訴我如何重跑 dev，以及為什麼舊的 tunnel 會失效。
+不要向我索取 HashKey 或 HashIV。
+```
+
 ## 這個 App 做什麼
 
 - 訂單付款（`orders/paid`）時開立發票。可選即時開立、等待觸發，或預約開立。
@@ -188,6 +270,14 @@ npm run build
 
 Self-hosted Shopify app that issues Taiwan ezPay e-invoices. Each installed shop saves its own merchant id and keys in the embedded settings page. Those keys are encrypted at rest. Environment keys are not used unless `EZPAY_SINGLE_STORE_MODE=true`.
 
-You create your own Shopify app (`shopify app config link`), host this process, and use the ezPay test host `cinv.ezpay.com.tw` until you choose production in settings. See the Traditional Chinese sections for protected customer data, scopes, the cart block versus the checkout extension, Docker / Fly.io / Render, and the invoice rules learned in testing. Do not commit secrets. Report vulnerabilities privately (`SECURITY.md`).
+You create your own Shopify app (`shopify app config link`), host this process, and use the ezPay test host `cinv.ezpay.com.tw` until you choose production in settings. See the Traditional Chinese sections for protected customer data, scopes, the cart block versus the checkout extension, Docker / Fly.io / Render, and the invoice rules learned in testing. Do not commit secrets. Report vulnerabilities privately (`SECURITY.md`). Agent instructions are in [AGENTS.md](AGENTS.md).
+
+### Install with an AI coding agent
+
+An agent such as Cursor, Claude Code, Codex, or Grok Build can install dependencies, run `shopify app dev`, deploy Docker / Fly.io / Render, and explain errors. It cannot create your Shopify Partner account, approve the CLI device login, turn on protected customer data, sign an ezPay contract, or pay for hosting.
+
+You must copy MerchantID, HashKey, and HashIV from the ezPay console into the app’s settings page yourself. Do not paste HashKey, HashIV, the Shopify API secret, access tokens, `CREDENTIALS_ENCRYPTION_KEY`, or a storefront password into the chat. Keep secrets in `.env` or the host’s secret manager. Start on `https://cinv.ezpay.com.tw`. Read the agent’s diff before you accept it, and do not commit a `shopify.app.toml` that contains your real client id.
+
+Copy-paste prompts, in Traditional Chinese, are in the section 「用 AI 助手安裝與設定」 above. They cover local dev, Fly.io / Render / Docker, SQLite to Postgres, and the common failures: `INV90005` when a kiosk flag is sent without a contract, a bad CheckCode, and webhooks that stop after the dev tunnel URL changes.
 
 MIT License. Copyright 2026 jengwen7-chang.
