@@ -1,0 +1,105 @@
+.ezpay-cart-box {
+  border: 1px solid #e2e4e8;
+  border-radius: 8px;
+  padding: 16px;
+  margin: 16px 0;
+  background: #fafafa;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.ezpay-cart-title {
+  margin: 0 0 12px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ezpay-radio-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.ezpay-radio-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.ezpay-field-group {
+  margin-top: 10px;
+}
+
+.ezpay-field-label {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+
+.ezpay-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.ezpay-input,
+.ezpay-select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #c9cdd3;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+.ezpay-verify-btn {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border: 1px solid #1f2937;
+  border-radius: 6px;
+  background: #1f2937;
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ezpay-verify-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ezpay-quick-codes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ezpay-chip-btn {
+  padding: 4px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ezpay-msg {
+  margin-top: 6px;
+  font-size: 13px;
+}
+
+.ezpay-msg--ok {
+  color: #047857;
+}
+
+.ezpay-msg--err {
+  color: #b91c1c;
+}
+
+.ezpay-hidden {
+  display: none !important;
+}

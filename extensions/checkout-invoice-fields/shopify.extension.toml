@@ -1,0 +1,27 @@
+api_version = "2025-10"
+
+[[extensions]]
+type = "ui_extension"
+name = "ezPay 結帳發票載具欄位"
+handle = "checkout-invoice-fields"
+
+[[extensions.targeting]]
+module = "./src/Checkout.tsx"
+target = "purchase.checkout.block.render"
+
+[extensions.capabilities]
+api_access = true
+network_access = true
+block_progress = true
+
+[extensions.settings]
+  [[extensions.settings.fields]]
+  key = "app_url"
+  type = "single_line_text_field"
+  name = "App 後端網址 (用於條碼即時驗證)"
+  description = "例如 https://your-ezpay-app.example.com"
+
+  [[extensions.settings.fields]]
+  key = "enable_live_verification"
+  type = "boolean"
+  name = "啟用手機條碼與捐贈碼即時驗證"

@@ -1,0 +1,118 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Session {
+  id                  String    @id
+  shop                String
+  state               String
+  isOnline            Boolean   @default(false)
+  scope               String?
+  expires             DateTime?
+  accessToken         String
+  userId              BigInt?
+  firstName           String?
+  lastName            String?
+  email               String?
+  accountOwner        Boolean   @default(false)
+  locale              String?
+  collaborator        Boolean?  @default(false)
+  emailVerified       Boolean?  @default(false)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
+}
+
+model ShopSettings {
+  shop                  String   @id
+  ezpayEnvironment      String   @default("sandbox")
+  ezpayMerchantId       String   @default("")
+  ezpayHashKeyEnc       String   @default("")
+  ezpayHashIvEnc        String   @default("")
+  autoIssueTrigger      String   @default("orders_paid")
+  issueMode             String   @default("immediate")
+  scheduleDays          Int      @default(7)
+  autoVoidOnCancel      Boolean  @default(false)
+  autoAllowanceOnRefund Boolean  @default(false)
+  defaultTaxType        String   @default("1")
+  defaultTaxRate        Float    @default(5)
+  defaultB2cCarrierMode String   @default("ezpay_member")
+  enableBarcodeVerify   Boolean  @default(true)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
+model InvoiceRecord {
+  id               String            @id @default(cuid())
+  shop             String
+  shopifyOrderId   String
+  shopifyOrderName String
+  merchantOrderNo  String            @unique
+  status           String            @default("PENDING")
+  category         String            @default("B2C")
+  buyerName        String            @default("")
+  buyerUbn         String            @default("")
+  buyerEmail       String            @default("")
+  buyerAddress     String            @default("")
+  carrierType      String            @default("")
+  carrierNum       String            @default("")
+  loveCode         String            @default("")
+  printFlag        String            @default("N")
+  amt              Int               @default(0)
+  taxAmt           Int               @default(0)
+  totalAmt         Int               @default(0)
+  remainAmt        Int               @default(0)
+  invoiceNumber    String?
+  invoiceTransNo   String?
+  randomNum        String?
+  barCode          String?
+  qrcodeL          String?
+  qrcodeR          String?
+  uploadStatus     String?
+  createStatusTime String?
+  issuedAt         DateTime?
+  voidedAt         DateTime?
+  voidReason       String?
+  lastErrorCode    String?
+  lastErrorMessage String?
+  rawRequestJson   String?
+  rawResponseJson  String?
+  allowances       AllowanceRecord[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  @@index([shop, shopifyOrderId])
+  @@index([shop, status])
+}
+
+model AllowanceRecord {
+  id               String        @id @default(cuid())
+  shop             String
+  invoiceRecordId  String
+  invoiceRecord    InvoiceRecord @relation(fields: [invoiceRecordId], references: [id], onDelete: Cascade)
+  shopifyRefundId  String?
+  allowanceNo      String?
+  merchantOrderNo  String
+  allowanceAmt     Int
+  remainAmt        Int?
+  status           String        @default("PENDING")
+  voidReason       String?
+  lastErrorCode    String?
+  lastErrorMessage String?
+  rawResponseJson  String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  @@index([shop, invoiceRecordId])
+}
+
+model WebhookEvent {
+  webhookId   String   @id
+  shop        String
+  topic       String
+  processedAt DateTime @default(now())
+}

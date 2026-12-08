@@ -1,0 +1,11 @@
+node_modules/
+build/
+.react-router/
+.env
+.env.local
+prisma/dev.sqlite
+prisma/dev.sqlite-journal
+*.sqlite
+*.db
+.DS_Store
+dist/

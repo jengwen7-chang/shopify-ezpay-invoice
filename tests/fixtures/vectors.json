@@ -1,0 +1,49 @@
+{
+    "_comment": "PDF 附件一、二的真實範例：所有 expected_output/signature 已用 Python cryptography + hashlib 計算並驗證 100% 吻合 PDF。",
+
+    "AesEncryptionExample_Attachment1": {
+        "_source": "ezPay INVI 1.2.2 附件一 加密範例輸出",
+        "_verified": "100% 吻合 PDF 附件一的 Hex 字串",
+        "aes": {
+            "algorithm": "AES-256-CBC",
+            "padding": "Custom PKCS#7, 32-byte boundary",
+            "output_encoding": "Hex (lowercase per PDF C# sample)",
+            "key": "abcdefghijklmnopqrstuvwxyzabcdef",
+            "key_hex": "6162636465666768696a6b6c6d6e6f707172737475767778797a616263646566",
+            "iv": "1234567891234567",
+            "iv_hex": "31323334353637383931323334353637",
+            "plaintext": "RespondType=JSON&Version=1.4&TimeStamp=1444963784&TransNum=&MerchantOrderNo=201409170000001&BuyerName=%E7%8E%8B%E5%A4%A7%E5%93%81&BuyerUBN=54352706&BuyerAddress=%E5%8F%B0%E5%8C%97%E5%B8%82%E5%8D%97%E6%B8%AF%E5%8D%80%E5%8D%97%E6%B8%AF%E8%B7%AF%E4%BA%8C%E6%AE%B597%E8%99%9F8%E6%A8%93&BuyerEmail=54352706%40pay2go.com&Category=B2B&TaxType=1&TaxRate=5&Amt=490&TaxAmt=10&TotalAmt=500&CarrierType=&CarrierNum=&LoveCode=&PrintFlag=Y&ItemName=%E5%95%86%E5%93%81%E4%B8%80%7C%E5%95%86%E5%93%81%E4%BA%8C&ItemCount=1%7C2&ItemUnit=%E5%80%8B%7C%E5%80%8B&ItemPrice=300%7C100&ItemAmt=300%7C200&Comment=%E5%82%99%E8%A8%BB&CreateStatusTime=&Status=1",
+            "expected_output": "70a61189d7dc0f6abefe7643da144af543470ddf87b1de14ae20cf104f730dee3f872d15ec141795895ca901e04b59bd691657557d884265e2c817b8db15b5563c846c88d228bec7d4c9aa57b9d3e5e22c73573e1dc4393c0057185920920fcf17438ec94c82de1b109594283c3df21dfc2e3d10a7748d5c9e2f0272e6ff34df191bb517a973671833c52dd4a67b27a166f371488a3adc973f0277020dd528353ae88ae1dda9f88f0474f48e452d5a2e68f41e5c8033937dbb72607003610095b7c0717250e4c8c3611f699fceaa6fd88a687cc7b3ac5edff3a3a11ac7d040755c7f8c1725011645ea139ceb355e309b4bee95a8c37cf9b2f2027b1b7943bc5a946f5879416b2ddf45dd2f4163fe3d995bd189f3053a391463565d3f1e284056c21d031554f7d28ed2d674ff62c24b0e93943e20ddd6bf79e6d519fc03c590a70f40b2d559ced5a8cd0c1de0d4154112c2fe881c2f352369c23ef2a68cdeacea72d38c4349484793a93dbbf66078ac533a868cb7378c61c47b79a6c756a3aa4845006f97bb97ab43a43e17d512c65d2681ed5dd00ef4e0fe76c50f4c093452ee32bc34dadf31cb1d3c562d8d2149506aaa4f2d764ea8e189635aa61863155bec033a5fbeba58a463f1f3fc29184fbb85012f339fb57fe96a513ea64cb5b96b7989a2ede6a6a9c164bd170652f433688b435e8dcf5246890f2fb9a38fbfe67ed92150d939a690cacb5f3618a7e1234befad329e69e56da113cc2889e8ecc2bee9cd4c31eeb44f35817f4b2580510cf6b24189df119f07f8f6940e5cd24c23d3bc350975a20a51cd8e8a26254cb25a805929b84bc1bf16143ed4fb6c3875607ba7089889e24ab662469997cec4cb7f6cd1502eded8cd9ab50380305b71e1fa57c4"
+        }
+    },
+
+    "CheckCodeExample_Attachment2": {
+        "_source": "ezPay INVI 1.2.2 附件二 CheckCode 範例",
+        "_verified": "100% 吻合 PDF 附件二原文（PHP 例）",
+        "sha256": {
+            "algorithm": "SHA-256",
+            "output": "HEX-UPPER",
+            "concat_order": "前IV後KEY (字段字母排序)",
+            "key_name": "HashKey",
+            "key_value": "abcdefghijklmnopqrstuvwxyzabcdef",
+            "iv_name": "HashIV",
+            "iv_value": "1234567891234567",
+            "field_order": [
+                "InvoiceTransNo",
+                "MerchantID",
+                "MerchantOrderNo",
+                "RandomNum",
+                "TotalAmt"
+            ],
+            "sample_values": {
+                "InvoiceTransNo": "14061313541640927",
+                "MerchantID": "3622183",
+                "MerchantOrderNo": "201409170000001",
+                "RandomNum": "0142",
+                "TotalAmt": "500"
+            },
+            "raw_string": "HashIV=1234567891234567&InvoiceTransNo=14061313541640927&MerchantID=3622183&MerchantOrderNo=201409170000001&RandomNum=0142&TotalAmt=500&HashKey=abcdefghijklmnopqrstuvwxyzabcdef",
+            "expected_signature": "303AB800650B724733B5D91CBCE075D9EA09E4CDE9CD33461D45F07D5EC7EECB"
+        }
+    }
+}

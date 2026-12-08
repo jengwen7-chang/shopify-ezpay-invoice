@@ -1,0 +1,647 @@
+import type { AllowanceRecord, InvoiceRecord } from "@prisma/client";
+import prisma from "~/db.server";
+import { EzPayClient } from "./ezpay/client";
+import type {
+  EzPayApiResponse,
+  EzPayConfig,
+  VerifyBarcodeResult,
+  VerifyLoveCodeResult,
+} from "./ezpay/types";
+import {
+  buildAllowanceInput,
+  buildMerchantOrderNo,
+  mapShopifyOrderToEzPayIssue,
+  type NormalizedShopifyOrder,
+  type ParsedInvoiceAttributes,
+} from "./order-mapper";
+import {
+  getDecryptedEzPayConfig,
+  getOrCreateShopSettings,
+} from "./settings.server";
+import {
+  type AdminGraphqlClient,
+  syncInvoiceToShopifyOrder,
+} from "./shopify-order.server";
+
+async function requireEzPayClient(shop: string): Promise<{
+  client: EzPayClient;
+  config: EzPayConfig;
+}> {
+  const config = await getDecryptedEzPayConfig(shop);
+  if (!config) {
+    throw new Error(
+      "尚未設定 ezPay 商店代號、HashKey 或 HashIV，請先至「設定」頁面完成配置。",
+    );
+  }
+  return { client: new EzPayClient(config), config };
+}
+
+export async function issueInvoiceForOrder(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  order: NormalizedShopifyOrder;
+  forceRetry?: boolean;
+  overrideAttrs?: Partial<ParsedInvoiceAttributes>;
+}): Promise<InvoiceRecord> {
+  const { shop, admin, order, forceRetry = false, overrideAttrs } = params;
+  const settings = await getOrCreateShopSettings(shop);
+  const { client } = await requireEzPayClient(shop);
+
+  const existingRecords = await prisma.invoiceRecord.findMany({
+    where: { shop, shopifyOrderId: order.shopifyOrderId },
+    orderBy: { createdAt: "desc" },
+  });
+
+  const active = existingRecords.find((r) =>
+    [
+      "ISSUED",
+      "WAITING_TRIGGER",
+      "SCHEDULED",
+      "ALLOWANCE_PARTIAL",
+      "ALLOWANCE_FULL",
+    ].includes(r.status),
+  );
+
+  if (active && !forceRetry) {
+    return active;
+  }
+
+  const attempt = existingRecords.length + 1;
+  const merchantOrderNo = buildMerchantOrderNo(order.shopifyOrderId, attempt);
+  const issueInput = mapShopifyOrderToEzPayIssue(
+    order,
+    settings,
+    merchantOrderNo,
+    overrideAttrs,
+  );
+
+  let record = await prisma.invoiceRecord.create({
+    data: {
+      shop,
+      shopifyOrderId: order.shopifyOrderId,
+      shopifyOrderName: order.orderName,
+      merchantOrderNo,
+      status: "PENDING",
+      category: issueInput.category,
+      buyerName: issueInput.buyerName,
+      buyerUbn: issueInput.buyerUbn ?? "",
+      buyerEmail: issueInput.buyerEmail ?? "",
+      buyerAddress: issueInput.buyerAddress ?? "",
+      carrierType: issueInput.carrierType ?? "",
+      carrierNum: issueInput.carrierNum ?? "",
+      loveCode: issueInput.loveCode ?? "",
+      printFlag: issueInput.printFlag,
+      amt: issueInput.amt,
+      taxAmt: issueInput.taxAmt,
+      totalAmt: issueInput.totalAmt,
+      remainAmt: issueInput.totalAmt,
+      createStatusTime: issueInput.createStatusTime || null,
+      rawRequestJson: JSON.stringify(issueInput),
+    },
+  });
+
+  try {
+    const res = await client.issueInvoice(issueInput);
+    if (res.status === "SUCCESS" && res.result) {
+      const nextStatus =
+        issueInput.status === "0"
+          ? "WAITING_TRIGGER"
+          : issueInput.status === "3"
+            ? "SCHEDULED"
+            : "ISSUED";
+
+      record = await prisma.invoiceRecord.update({
+        where: { id: record.id },
+        data: {
+          status: nextStatus,
+          invoiceNumber: res.result.InvoiceNumber || null,
+          invoiceTransNo: res.result.InvoiceTransNo || null,
+          randomNum: res.result.RandomNum || null,
+          barCode: res.result.BarCode || null,
+          qrcodeL: res.result.QRcodeL || null,
+          qrcodeR: res.result.QRcodeR || null,
+          issuedAt: nextStatus === "ISSUED" ? new Date() : null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          rawResponseJson: res.rawText,
+        },
+      });
+    } else {
+      record = await prisma.invoiceRecord.update({
+        where: { id: record.id },
+        data: {
+          status: "FAILED",
+          lastErrorCode: res.status,
+          lastErrorMessage: res.errorDescription ?? res.message,
+          rawResponseJson: res.rawText,
+        },
+      });
+    }
+  } catch (err) {
+    record = await prisma.invoiceRecord.update({
+      where: { id: record.id },
+      data: {
+        status: "FAILED",
+        lastErrorCode: "NETWORK_OR_CONFIG_ERROR",
+        lastErrorMessage: err instanceof Error ? err.message : String(err),
+      },
+    });
+  }
+
+  await syncInvoiceToShopifyOrder(admin, order.shopifyOrderId, record);
+  return record;
+}
+
+export async function touchIssueInvoiceRecord(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  invoiceRecordId: string;
+}): Promise<InvoiceRecord> {
+  const existing = await prisma.invoiceRecord.findFirstOrThrow({
+    where: { id: params.invoiceRecordId, shop: params.shop },
+  });
+
+  if (!["WAITING_TRIGGER", "SCHEDULED"].includes(existing.status)) {
+    throw new Error(`目前狀態 (${existing.status}) 不可執行觸發開立`);
+  }
+  if (!existing.invoiceTransNo) {
+    throw new Error("缺少 ezPay InvoiceTransNo，無法觸發開立");
+  }
+
+  const { client } = await requireEzPayClient(params.shop);
+  const res = await client.touchIssueInvoice({
+    invoiceTransNo: existing.invoiceTransNo,
+    merchantOrderNo: existing.merchantOrderNo,
+    totalAmt: existing.totalAmt,
+  });
+
+  if (res.status !== "SUCCESS" || !res.result) {
+    const failed = await prisma.invoiceRecord.update({
+      where: { id: existing.id },
+      data: {
+        lastErrorCode: res.status,
+        lastErrorMessage: res.errorDescription ?? res.message,
+        rawResponseJson: res.rawText,
+      },
+    });
+    return failed;
+  }
+
+  const updated = await prisma.invoiceRecord.update({
+    where: { id: existing.id },
+    data: {
+      status: "ISSUED",
+      invoiceNumber: res.result.InvoiceNumber || existing.invoiceNumber,
+      invoiceTransNo: res.result.InvoiceTransNo || existing.invoiceTransNo,
+      randomNum: res.result.RandomNum || existing.randomNum,
+      barCode: res.result.BarCode || existing.barCode,
+      qrcodeL: res.result.QRcodeL || existing.qrcodeL,
+      qrcodeR: res.result.QRcodeR || existing.qrcodeR,
+      issuedAt: new Date(),
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      rawResponseJson: res.rawText,
+    },
+  });
+
+  await syncInvoiceToShopifyOrder(params.admin, updated.shopifyOrderId, updated);
+  return updated;
+}
+
+export async function voidInvoiceRecord(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  invoiceRecordId: string;
+  reason: string;
+}): Promise<InvoiceRecord> {
+  const existing = await prisma.invoiceRecord.findFirstOrThrow({
+    where: { id: params.invoiceRecordId, shop: params.shop },
+  });
+
+  if (!existing.invoiceNumber) {
+    throw new Error("發票尚未產生發票號碼，無法作廢");
+  }
+  if (existing.status === "VOIDED") {
+    return existing;
+  }
+
+  const { client } = await requireEzPayClient(params.shop);
+  const res = await client.invalidInvoice({
+    invoiceNumber: existing.invoiceNumber,
+    invalidReason: params.reason || "訂單取消",
+  });
+
+  if (res.status !== "SUCCESS") {
+    return prisma.invoiceRecord.update({
+      where: { id: existing.id },
+      data: {
+        lastErrorCode: res.status,
+        lastErrorMessage: res.errorDescription ?? res.message,
+        rawResponseJson: res.rawText,
+      },
+    });
+  }
+
+  const updated = await prisma.invoiceRecord.update({
+    where: { id: existing.id },
+    data: {
+      status: "VOIDED",
+      voidedAt: new Date(),
+      voidReason: params.reason || "訂單取消",
+      remainAmt: 0,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      rawResponseJson: res.rawText,
+    },
+  });
+
+  await syncInvoiceToShopifyOrder(params.admin, updated.shopifyOrderId, updated);
+  return updated;
+}
+
+export async function syncInvoiceStatus(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  invoiceRecordId: string;
+}): Promise<InvoiceRecord> {
+  const existing = await prisma.invoiceRecord.findFirstOrThrow({
+    where: { id: params.invoiceRecordId, shop: params.shop },
+    include: { allowances: true },
+  });
+
+  const { client } = await requireEzPayClient(params.shop);
+  const res = await client.searchInvoice(
+    existing.invoiceNumber && existing.randomNum
+      ? {
+          searchType: "0",
+          invoiceNumber: existing.invoiceNumber,
+          randomNum: existing.randomNum,
+        }
+      : {
+          searchType: "1",
+          merchantOrderNo: existing.merchantOrderNo,
+          totalAmt: existing.totalAmt,
+        },
+  );
+
+  if (res.status !== "SUCCESS" || !res.result) {
+    return prisma.invoiceRecord.update({
+      where: { id: existing.id },
+      data: {
+        lastErrorCode: res.status,
+        lastErrorMessage: res.errorDescription ?? res.message,
+      },
+    });
+  }
+
+  let nextStatus = existing.status;
+  if (res.result.InvoiceStatus === "2") {
+    nextStatus = "VOIDED";
+  } else if (
+    res.result.InvoiceStatus === "1" &&
+    ["WAITING_TRIGGER", "SCHEDULED", "PENDING"].includes(existing.status)
+  ) {
+    nextStatus = "ISSUED";
+  }
+
+  const updated = await prisma.invoiceRecord.update({
+    where: { id: existing.id },
+    data: {
+      status: nextStatus,
+      invoiceNumber: res.result.InvoiceNumber || existing.invoiceNumber,
+      invoiceTransNo: res.result.InvoiceTransNo || existing.invoiceTransNo,
+      randomNum: res.result.RandomNum || existing.randomNum,
+      uploadStatus: res.result.UploadStatus ?? existing.uploadStatus,
+      barCode: res.result.BarCode ?? existing.barCode,
+      qrcodeL: res.result.QRcodeL ?? existing.qrcodeL,
+      qrcodeR: res.result.QRcodeR ?? existing.qrcodeR,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      rawResponseJson: res.rawText,
+    },
+  });
+
+  await syncInvoiceToShopifyOrder(
+    params.admin,
+    updated.shopifyOrderId,
+    updated,
+    existing.allowances,
+  );
+  return updated;
+}
+
+export async function createAllowanceRecord(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  invoiceRecordId: string;
+  amount: number;
+  itemName?: string;
+  confirmImmediately?: boolean;
+  shopifyRefundId?: string;
+}): Promise<AllowanceRecord> {
+  const invoice = await prisma.invoiceRecord.findFirstOrThrow({
+    where: { id: params.invoiceRecordId, shop: params.shop },
+  });
+
+  if (!invoice.invoiceNumber) {
+    throw new Error("原發票尚未開立發票號碼，無法開立折讓");
+  }
+  if (!["ISSUED", "ALLOWANCE_PARTIAL"].includes(invoice.status)) {
+    throw new Error(`發票狀態 (${invoice.status}) 不可開立折讓`);
+  }
+
+  const allowanceAmt = Math.round(params.amount);
+  if (allowanceAmt <= 0 || allowanceAmt > invoice.remainAmt) {
+    throw new Error(
+      `折讓金額 (${allowanceAmt}) 必須介於 1 至剩餘可折讓金額 (${invoice.remainAmt}) 之間`,
+    );
+  }
+
+  const confirmImmediately = params.confirmImmediately !== false;
+  const { client } = await requireEzPayClient(params.shop);
+  const input = buildAllowanceInput({
+    invoiceNumber: invoice.invoiceNumber,
+    merchantOrderNo: invoice.merchantOrderNo,
+    category: invoice.category === "B2B" ? "B2B" : "B2C",
+    refundAmount: allowanceAmt,
+    itemName: params.itemName,
+    buyerEmail: invoice.buyerEmail,
+    confirmImmediately,
+  });
+
+  const res = await client.issueAllowance(input);
+  if (res.status !== "SUCCESS" || !res.result) {
+    return prisma.allowanceRecord.create({
+      data: {
+        shop: params.shop,
+        invoiceRecordId: invoice.id,
+        shopifyRefundId: params.shopifyRefundId ?? null,
+        merchantOrderNo: invoice.merchantOrderNo,
+        allowanceAmt,
+        status: "FAILED",
+        lastErrorCode: res.status,
+        lastErrorMessage: res.errorDescription ?? res.message,
+        rawResponseJson: res.rawText,
+      },
+    });
+  }
+
+  const remainAmt = Number(res.result.RemainAmt ?? invoice.remainAmt - allowanceAmt);
+  const allowance = await prisma.allowanceRecord.create({
+    data: {
+      shop: params.shop,
+      invoiceRecordId: invoice.id,
+      shopifyRefundId: params.shopifyRefundId ?? null,
+      allowanceNo: res.result.AllowanceNo,
+      merchantOrderNo: invoice.merchantOrderNo,
+      allowanceAmt,
+      remainAmt,
+      status: confirmImmediately ? "CONFIRMED" : "WAITING_CONFIRM",
+      rawResponseJson: res.rawText,
+    },
+  });
+
+  if (confirmImmediately) {
+    const nextRemain = Math.max(0, remainAmt);
+    const updatedInvoice = await prisma.invoiceRecord.update({
+      where: { id: invoice.id },
+      data: {
+        remainAmt: nextRemain,
+        status: nextRemain === 0 ? "ALLOWANCE_FULL" : "ALLOWANCE_PARTIAL",
+      },
+      include: { allowances: true },
+    });
+    await syncInvoiceToShopifyOrder(
+      params.admin,
+      updatedInvoice.shopifyOrderId,
+      updatedInvoice,
+      updatedInvoice.allowances,
+    );
+  }
+
+  return allowance;
+}
+
+export async function touchAllowanceRecord(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  allowanceRecordId: string;
+  action: "C" | "D";
+}): Promise<AllowanceRecord> {
+  const allowance = await prisma.allowanceRecord.findFirstOrThrow({
+    where: { id: params.allowanceRecordId, shop: params.shop },
+    include: { invoiceRecord: true },
+  });
+
+  if (!allowance.allowanceNo) {
+    throw new Error("缺少折讓單號 AllowanceNo");
+  }
+  if (allowance.status !== "WAITING_CONFIRM") {
+    throw new Error(`折讓狀態 (${allowance.status}) 不可執行確認或取消`);
+  }
+
+  const { client } = await requireEzPayClient(params.shop);
+  const res = await client.touchAllowance({
+    allowanceStatus: params.action,
+    allowanceNo: allowance.allowanceNo,
+    merchantOrderNo: allowance.merchantOrderNo,
+    totalAmt: allowance.allowanceAmt,
+  });
+
+  if (res.status !== "SUCCESS" || !res.result) {
+    return prisma.allowanceRecord.update({
+      where: { id: allowance.id },
+      data: {
+        lastErrorCode: res.status,
+        lastErrorMessage: res.errorDescription ?? res.message,
+        rawResponseJson: res.rawText,
+      },
+    });
+  }
+
+  const nextRemain = Number(
+    res.result.RemainAmt ??
+      (params.action === "C"
+        ? Math.max(0, allowance.invoiceRecord.remainAmt - allowance.allowanceAmt)
+        : allowance.invoiceRecord.remainAmt),
+  );
+
+  const updatedAllowance = await prisma.allowanceRecord.update({
+    where: { id: allowance.id },
+    data: {
+      status: params.action === "C" ? "CONFIRMED" : "CANCELLED",
+      remainAmt: nextRemain,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      rawResponseJson: res.rawText,
+    },
+  });
+
+  if (params.action === "C") {
+    const updatedInvoice = await prisma.invoiceRecord.update({
+      where: { id: allowance.invoiceRecordId },
+      data: {
+        remainAmt: nextRemain,
+        status: nextRemain === 0 ? "ALLOWANCE_FULL" : "ALLOWANCE_PARTIAL",
+      },
+      include: { allowances: true },
+    });
+    await syncInvoiceToShopifyOrder(
+      params.admin,
+      updatedInvoice.shopifyOrderId,
+      updatedInvoice,
+      updatedInvoice.allowances,
+    );
+  }
+
+  return updatedAllowance;
+}
+
+export async function voidAllowanceRecord(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  allowanceRecordId: string;
+  reason: string;
+}): Promise<AllowanceRecord> {
+  const allowance = await prisma.allowanceRecord.findFirstOrThrow({
+    where: { id: params.allowanceRecordId, shop: params.shop },
+    include: { invoiceRecord: true },
+  });
+
+  if (!allowance.allowanceNo) {
+    throw new Error("缺少折讓單號 AllowanceNo");
+  }
+  if (allowance.status !== "CONFIRMED") {
+    throw new Error("僅已確認的折讓單可執行作廢");
+  }
+
+  const { client } = await requireEzPayClient(params.shop);
+  const res = await client.invalidAllowance({
+    allowanceNo: allowance.allowanceNo,
+    invalidReason: params.reason || "折讓作廢",
+  });
+
+  if (res.status !== "SUCCESS") {
+    return prisma.allowanceRecord.update({
+      where: { id: allowance.id },
+      data: {
+        lastErrorCode: res.status,
+        lastErrorMessage: res.errorDescription ?? res.message,
+        rawResponseJson: res.rawText,
+      },
+    });
+  }
+
+  const updatedAllowance = await prisma.allowanceRecord.update({
+    where: { id: allowance.id },
+    data: {
+      status: "VOIDED",
+      voidReason: params.reason || "折讓作廢",
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      rawResponseJson: res.rawText,
+    },
+  });
+
+  const restoredRemain = Math.min(
+    allowance.invoiceRecord.totalAmt,
+    allowance.invoiceRecord.remainAmt + allowance.allowanceAmt,
+  );
+  const updatedInvoice = await prisma.invoiceRecord.update({
+    where: { id: allowance.invoiceRecordId },
+    data: {
+      remainAmt: restoredRemain,
+      status:
+        restoredRemain === allowance.invoiceRecord.totalAmt
+          ? "ISSUED"
+          : "ALLOWANCE_PARTIAL",
+    },
+    include: { allowances: true },
+  });
+
+  await syncInvoiceToShopifyOrder(
+    params.admin,
+    updatedInvoice.shopifyOrderId,
+    updatedInvoice,
+    updatedInvoice.allowances,
+  );
+
+  return updatedAllowance;
+}
+
+export async function resendInvoiceNotification(params: {
+  shop: string;
+  invoiceRecordId: string;
+  email: string;
+  contentType?: "1" | "2";
+}) {
+  const invoice = await prisma.invoiceRecord.findFirstOrThrow({
+    where: { id: params.invoiceRecordId, shop: params.shop },
+  });
+  if (!invoice.invoiceNumber || !invoice.invoiceTransNo) {
+    throw new Error("發票尚未開立完成，無法補發通知信");
+  }
+
+  const { client } = await requireEzPayClient(params.shop);
+  return client.sendInvoiceNotify({
+    merchantOrderNo: invoice.merchantOrderNo,
+    invoiceTransNo: invoice.invoiceTransNo,
+    invoiceNumber: invoice.invoiceNumber,
+    notifyEmail: params.email || invoice.buyerEmail,
+    invoiceStatus: invoice.status === "VOIDED" ? "2" : "1",
+    contentType: params.contentType ?? "1",
+  });
+}
+
+export async function resendAllowanceNotification(params: {
+  shop: string;
+  allowanceRecordId: string;
+  email: string;
+  contentType?: "1" | "2";
+}) {
+  const allowance = await prisma.allowanceRecord.findFirstOrThrow({
+    where: { id: params.allowanceRecordId, shop: params.shop },
+    include: { invoiceRecord: true },
+  });
+  if (
+    !allowance.allowanceNo ||
+    !allowance.invoiceRecord.invoiceNumber ||
+    !allowance.invoiceRecord.invoiceTransNo
+  ) {
+    throw new Error("缺少折讓單號或原發票序號，無法補發折讓通知");
+  }
+
+  const { client } = await requireEzPayClient(params.shop);
+  return client.sendAllowanceNotify({
+    merchantOrderNo: allowance.merchantOrderNo,
+    invoiceTransNo: allowance.invoiceRecord.invoiceTransNo,
+    invoiceNumber: allowance.invoiceRecord.invoiceNumber,
+    allowanceNo: allowance.allowanceNo,
+    notifyEmail: params.email || allowance.invoiceRecord.buyerEmail,
+    contentType: params.contentType ?? "1",
+  });
+}
+
+export async function verifyCarrierForShop(params: {
+  shop: string;
+  type: "barcode";
+  value: string;
+}): Promise<EzPayApiResponse<VerifyBarcodeResult>>;
+export async function verifyCarrierForShop(params: {
+  shop: string;
+  type: "lovecode";
+  value: string;
+}): Promise<EzPayApiResponse<VerifyLoveCodeResult>>;
+export async function verifyCarrierForShop(params: {
+  shop: string;
+  type: "barcode" | "lovecode";
+  value: string;
+}): Promise<
+  EzPayApiResponse<VerifyBarcodeResult> | EzPayApiResponse<VerifyLoveCodeResult>
+> {
+  const { client } = await requireEzPayClient(params.shop);
+  if (params.type === "barcode") {
+    return client.checkBarCode(params.value);
+  }
+  return client.checkLoveCode(params.value);
+}
