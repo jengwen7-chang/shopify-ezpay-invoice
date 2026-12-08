@@ -247,4 +247,64 @@ describe("EzPayClient", () => {
     expect(bdvRes.status).toBe("CHECKCODE_MISMATCH");
     expect(bdvRes.result).toBeNull();
   });
+
+  it("rejects SUCCESS responses that omit CheckCode instead of trusting them", async () => {
+    const invoiceFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          Status: "SUCCESS",
+          Message: "電子發票開立成功",
+          Result: JSON.stringify({
+            MerchantID: TEST_CONFIG.merchantId,
+            InvoiceTransNo: "14061313541640927",
+            MerchantOrderNo: "SH1001",
+            InvoiceNumber: "AB10000001",
+            RandomNum: "0142",
+            TotalAmt: "500",
+          }),
+        }),
+        { status: 200 },
+      );
+
+    const client = new EzPayClient(TEST_CONFIG, invoiceFetch);
+    const invRes = await client.issueInvoice({
+      merchantOrderNo: "SH1001",
+      status: "1",
+      category: "B2C",
+      buyerName: "王大品",
+      printFlag: "Y",
+      taxType: "1",
+      taxRate: 5,
+      amt: 476,
+      taxAmt: 24,
+      totalAmt: 500,
+      itemName: "商品",
+      itemCount: "1",
+      itemUnit: "件",
+      itemPrice: "500",
+      itemAmt: "500",
+    });
+    expect(invRes.status).toBe("CHECKCODE_MISMATCH");
+    expect(invRes.result).toBeNull();
+
+    const encryptedResult = aesEncryptEzPay(
+      "CellphoneBarcode=%2FABC.123&IsExist=Y",
+      TEST_CONFIG.hashKey,
+      TEST_CONFIG.hashIv,
+    );
+    const bdvFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          Status: "SUCCESS",
+          Message: "查詢成功",
+          Result: encryptedResult,
+        }),
+        { status: 200 },
+      );
+
+    const bdvClient = new EzPayClient(TEST_CONFIG, bdvFetch);
+    const bdvRes = await bdvClient.checkBarCode("/ABC.123");
+    expect(bdvRes.status).toBe("CHECKCODE_MISMATCH");
+    expect(bdvRes.result).toBeNull();
+  });
 });

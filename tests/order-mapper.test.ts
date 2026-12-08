@@ -4,6 +4,7 @@ import {
   addDaysTaiwanYyyyMmDd,
   buildAllowanceInput,
   buildMerchantOrderNo,
+  lineItemQuantity,
   mapShopifyOrderToEzPayIssue,
   normalizeRestOrderWebhook,
   type ShopInvoiceMappingSettings,
@@ -248,6 +249,43 @@ describe("order-mapper", () => {
     // 2026-12-08 01:30:00 Asia/Taipei == 2026-12-07T17:30:00.000Z UTC
     const earlyMorningTaipei = new Date("2026-12-07T17:30:00.000Z");
     expect(addDaysTaiwanYyyyMmDd(earlyMorningTaipei, 7)).toBe("2026-12-15");
+  });
+
+  it("drops line items Shopify has already removed (current_quantity 0) instead of invoicing them as quantity 1", () => {
+    expect(lineItemQuantity(0, 2)).toBe(0);
+    expect(lineItemQuantity(undefined, 2)).toBe(2);
+
+    const order = normalizeRestOrderWebhook({
+      id: 5912345678920,
+      name: "#1020",
+      email: "buyer@example.com",
+      current_total_price: "300",
+      line_items: [
+        {
+          title: "已刪除商品",
+          quantity: 1,
+          current_quantity: 0,
+          price: "500",
+        },
+        {
+          title: "保留商品",
+          quantity: 1,
+          current_quantity: 1,
+          price: "300",
+        },
+      ],
+    });
+
+    expect(order.lineItems).toEqual([
+      expect.objectContaining({ title: "保留商品", quantity: 1, unitPrice: 300 }),
+    ]);
+
+    const mapped = mapShopifyOrderToEzPayIssue(order, baseSettings, "SH1020");
+    expect(mapped.itemName).toBe("保留商品");
+    expect(mapped.itemCount).toBe("1");
+    expect(mapped.itemPrice).toBe("300");
+    expect(mapped.itemAmt).toBe("300");
+    expect(mapped.totalAmt).toBe(300);
   });
 
   it("falls back to paper invoice without fabricating fake email when order has no email", () => {

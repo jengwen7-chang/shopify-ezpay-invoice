@@ -1,6 +1,7 @@
 import type { AllowanceRecord, InvoiceRecord } from "@prisma/client";
 import {
   extractNumericShopifyId,
+  lineItemQuantity,
   type NormalizedShopifyOrder,
 } from "./order-mapper";
 
@@ -178,12 +179,20 @@ export async function fetchShopifyOrderById(
     totalDiscounts: Math.round(
       Number(order.totalDiscountsSet?.shopMoney?.amount ?? 0),
     ),
-    lineItems: lineNodes.map((node) => ({
-      title: String(node.title ?? "商品"),
-      quantity: Math.max(1, Number(node.currentQuantity ?? node.quantity ?? 1)),
-      unitPrice: Number(node.originalUnitPriceSet?.shopMoney?.amount ?? 0),
-      totalDiscount: Number(node.totalDiscountSet?.shopMoney?.amount ?? 0),
-    })),
+    lineItems: lineNodes.flatMap((node) => {
+      const quantity = lineItemQuantity(node.currentQuantity, node.quantity);
+      if (quantity < 1) {
+        return [];
+      }
+      return [
+        {
+          title: String(node.title ?? "商品"),
+          quantity,
+          unitPrice: Number(node.originalUnitPriceSet?.shopMoney?.amount ?? 0),
+          totalDiscount: Number(node.totalDiscountSet?.shopMoney?.amount ?? 0),
+        },
+      ];
+    }),
     attributes: Array.isArray(order.customAttributes)
       ? order.customAttributes
       : [],

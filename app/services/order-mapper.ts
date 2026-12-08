@@ -82,6 +82,19 @@ export class OrderInvoiceValidationError extends Error {
 }
 
 /**
+ * Quantity still on the order. Shopify sends `current_quantity` / `currentQuantity` = 0
+ * after a line is removed; that must not be coerced back to 1.
+ */
+export function lineItemQuantity(current: unknown, fallback: unknown): number {
+  const source = current ?? fallback ?? 1;
+  const quantity = Math.round(Number(source));
+  if (!Number.isFinite(quantity) || quantity < 1) {
+    return 0;
+  }
+  return quantity;
+}
+
+/**
  * Extract numeric Shopify order ID from either a REST numeric ID or a GraphQL GID (`gid://shopify/Order/12345`).
  */
 export function extractNumericShopifyId(idOrGid: string | number): string {
@@ -206,7 +219,11 @@ export function normalizeRestOrderWebhook(
     totalPrice: Math.round(Number(payload.current_total_price ?? payload.total_price ?? 0)),
     totalShippingPrice: Math.round(shippingTotal),
     totalDiscounts: Math.round(Number(payload.current_total_discounts ?? payload.total_discounts ?? 0)),
-    lineItems: lineItemsRaw.map((item) => {
+    lineItems: lineItemsRaw.flatMap((item) => {
+      const quantity = lineItemQuantity(item.current_quantity, item.quantity);
+      if (quantity < 1) {
+        return [];
+      }
       const allocations = Array.isArray(item.discount_allocations)
         ? (item.discount_allocations as Array<Record<string, unknown>>)
         : [];
@@ -217,12 +234,14 @@ export function normalizeRestOrderWebhook(
       const totalDiscount =
         allocDiscount > 0 ? allocDiscount : Number(item.total_discount ?? 0);
 
-      return {
-        title: String(item.title ?? item.name ?? "商品"),
-        quantity: Math.max(1, Math.round(Number(item.current_quantity ?? item.quantity ?? 1))),
-        unitPrice: Number(item.price ?? 0),
-        totalDiscount,
-      };
+      return [
+        {
+          title: String(item.title ?? item.name ?? "商品"),
+          quantity,
+          unitPrice: Number(item.price ?? 0),
+          totalDiscount,
+        },
+      ];
     }),
     attributes: noteAttributes,
     createdAt: typeof payload.created_at === "string" ? payload.created_at : undefined,

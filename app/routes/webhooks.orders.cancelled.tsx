@@ -5,7 +5,10 @@ import {
   getDecryptedEzPayConfig,
   getOrCreateShopSettings,
 } from "~/services/settings.server";
-import { withWebhookIdempotency } from "~/services/webhook-idempotency.server";
+import {
+  webhookOutcomeToResponse,
+  withWebhookIdempotency,
+} from "~/services/webhook-idempotency.server";
 import { authenticate } from "~/shopify.server";
 
 export const action = async ({ request }: ActionFunctionArgs) => {
@@ -39,11 +42,5 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     },
   );
 
-  if (outcome.skipped) {
-    return new Response("Already processed", { status: 200 });
-  }
-  if (outcome.retryable) {
-    return new Response("Retry needed", { status: 503 });
-  }
-  return new Response("OK", { status: 200 });
+  return webhookOutcomeToResponse(outcome);
 };
