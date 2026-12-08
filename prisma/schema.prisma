@@ -62,6 +62,8 @@ model InvoiceRecord {
   carrierNum       String            @default("")
   loveCode         String            @default("")
   printFlag        String            @default("N")
+  taxType          String            @default("1")
+  taxRate          Float             @default(5)
   amt              Int               @default(0)
   taxAmt           Int               @default(0)
   totalAmt         Int               @default(0)
@@ -114,5 +116,7 @@ model WebhookEvent {
   webhookId   String   @id
   shop        String
   topic       String
+  status      String   @default("PROCESSING")
   processedAt DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 }

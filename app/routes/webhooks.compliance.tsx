@@ -8,14 +8,31 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (topic === "CUSTOMERS_REDACT") {
     const email = (payload as { customer?: { email?: string } }).customer?.email;
     if (email) {
-      await prisma.invoiceRecord.updateMany({
-        where: { shop, buyerEmail: email },
-        data: {
-          buyerName: "[REDACTED]",
-          buyerEmail: "",
-          buyerAddress: "",
-        },
-      });
+      // Remove personal contact PII (email/address) across all matching records,
+      // while preserving statutory tax invoice fields (invoiceNumber, buyerUbn, B2B company title, amounts)
+      // required under Taiwan's Tax Collection Act & Business Entity Accounting Act.
+      await prisma.$transaction([
+        prisma.invoiceRecord.updateMany({
+          where: {
+            shop,
+            buyerEmail: email,
+            category: "B2C",
+            status: { in: ["PENDING", "WAITING_TRIGGER", "FAILED", "CANCELLED"] },
+          },
+          data: {
+            buyerName: "[REDACTED]",
+            buyerEmail: "",
+            buyerAddress: "",
+          },
+        }),
+        prisma.invoiceRecord.updateMany({
+          where: { shop, buyerEmail: email },
+          data: {
+            buyerEmail: "",
+            buyerAddress: "",
+          },
+        }),
+      ]);
     }
   } else if (topic === "SHOP_REDACT") {
     await prisma.$transaction([

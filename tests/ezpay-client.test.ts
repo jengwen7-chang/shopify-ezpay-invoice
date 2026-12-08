@@ -183,4 +183,68 @@ describe("EzPayClient", () => {
       "https://cinv.ezpay.com.tw/Api_notify/sendAllowanceIssue",
     ]);
   });
+
+  it("rejects responses with tampered CheckCode in issueInvoice and checkBarCode", async () => {
+    const mockTamperedInvoiceFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          Status: "SUCCESS",
+          Message: "電子發票開立成功",
+          Result: JSON.stringify({
+            MerchantID: TEST_CONFIG.merchantId,
+            InvoiceTransNo: "14061313541640927",
+            MerchantOrderNo: "SH1001",
+            InvoiceNumber: "AB10000001",
+            RandomNum: "0142",
+            TotalAmt: "500",
+            CheckCode: "0".repeat(64),
+          }),
+        }),
+        { status: 200 },
+      );
+
+    const client1 = new EzPayClient(TEST_CONFIG, mockTamperedInvoiceFetch);
+    const invRes = await client1.issueInvoice({
+      merchantOrderNo: "SH1001",
+      status: "1",
+      category: "B2C",
+      buyerName: "王大品",
+      printFlag: "Y",
+      taxType: "1",
+      taxRate: 5,
+      amt: 476,
+      taxAmt: 24,
+      totalAmt: 500,
+      itemName: "商品",
+      itemCount: "1",
+      itemUnit: "件",
+      itemPrice: "500",
+      itemAmt: "500",
+    });
+    expect(invRes.checkCodeValid).toBe(false);
+    expect(invRes.status).toBe("CHECKCODE_MISMATCH");
+    expect(invRes.result).toBeNull();
+
+    const encryptedResult = aesEncryptEzPay(
+      "CellphoneBarcode=%2FABC.123&IsExist=Y",
+      TEST_CONFIG.hashKey,
+      TEST_CONFIG.hashIv,
+    );
+    const mockTamperedBdvFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          Status: "SUCCESS",
+          Message: "查詢成功",
+          Result: encryptedResult,
+          CheckCode: "F".repeat(64),
+        }),
+        { status: 200 },
+      );
+
+    const client2 = new EzPayClient(TEST_CONFIG, mockTamperedBdvFetch);
+    const bdvRes = await client2.checkBarCode("/ABC.123");
+    expect(bdvRes.checkCodeValid).toBe(false);
+    expect(bdvRes.status).toBe("CHECKCODE_MISMATCH");
+    expect(bdvRes.result).toBeNull();
+  });
 });

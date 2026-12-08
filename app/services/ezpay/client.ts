@@ -69,6 +69,21 @@ function parseQueryStringToRecord(queryStr: string): Record<string, string> {
   return out;
 }
 
+function enforceCheckCodeValidity<T>(
+  res: EzPayApiResponse<T>,
+): EzPayApiResponse<T> {
+  if (res.checkCodeValid === false) {
+    return {
+      ...res,
+      status: "CHECKCODE_MISMATCH",
+      result: null,
+      errorDescription:
+        "ezPay 回應簽章 (CheckCode) 驗證失敗，資料可能遭竄改或 HashKey / HashIV 設定不一致",
+    };
+  }
+  return res;
+}
+
 /**
  * Official-spec HTTP client for ezPay E-Invoice API (`EZP_INVI_1.2.2` + `EZP_BDV_1.0.0` + `EZP_Mail_1.0.1`).
  */
@@ -229,7 +244,7 @@ export class EzPayClient {
       res.checkCodeValid = verifyHashEqual(expected, res.result.CheckCode);
     }
 
-    return res;
+    return enforceCheckCodeValidity(res);
   }
 
   /**
@@ -271,7 +286,7 @@ export class EzPayClient {
       res.checkCodeValid = verifyHashEqual(expected, res.result.CheckCode);
     }
 
-    return res;
+    return enforceCheckCodeValidity(res);
   }
 
   /**
@@ -388,7 +403,7 @@ export class EzPayClient {
       res.checkCodeValid = verifyHashEqual(expected, res.result.CheckCode);
     }
 
-    return res;
+    return enforceCheckCodeValidity(res);
   }
 
   /**
@@ -528,6 +543,18 @@ export class EzPayClient {
         this.config.hashIv,
       );
       checkCodeValid = verifyHashEqual(expected, parsed.CheckCode);
+      if (!checkCodeValid) {
+        return {
+          status: "CHECKCODE_MISMATCH",
+          message,
+          rawStatus: status,
+          rawText,
+          result: null,
+          checkCodeValid: false,
+          errorDescription:
+            "ezPay BDV 回應簽章 (CheckCode) 驗證失敗，拒絕解密回應資料",
+        };
+      }
     }
 
     const decryptedQuery = aesDecryptEzPay(

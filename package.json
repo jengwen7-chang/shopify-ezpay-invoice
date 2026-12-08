@@ -7,7 +7,7 @@
     "start": "react-router-serve ./build/server/index.js",
     "dev": "shopify app dev",
     "setup": "prisma generate && prisma db push",
-    "typecheck": "react-router typegen && tsc --noEmit",
+    "typecheck": "react-router typegen && tsc --noEmit && tsc -p extensions/checkout-invoice-fields/tsconfig.json --noEmit",
     "test": "vitest run"
   },
   "dependencies": {

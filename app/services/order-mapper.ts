@@ -71,6 +71,16 @@ export interface EzPayLineItemEntry {
   amt: number;
 }
 
+export class OrderInvoiceValidationError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "OrderInvoiceValidationError";
+    this.code = code;
+  }
+}
+
 /**
  * Extract numeric Shopify order ID from either a REST numeric ID or a GraphQL GID (`gid://shopify/Order/12345`).
  */
@@ -376,20 +386,28 @@ export function buildReconciledItems(
   return entries;
 }
 
-function addDaysYyyyMmDd(baseDate: Date, days: number): string {
-  const dt = new Date(baseDate.getTime());
-  dt.setUTCDate(dt.getUTCDate() + Math.max(1, days));
-  return dt.toISOString().slice(0, 10);
+const TAIWAN_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * Compute `YYYY-MM-DD` after `days` calendar days in Taiwan time (`Asia/Taipei`, UTC+8).
+ */
+export function addDaysTaiwanYyyyMmDd(baseDate: Date, days: number): string {
+  const shifted = new Date(baseDate.getTime() + TAIWAN_UTC_OFFSET_MS);
+  shifted.setUTCDate(shifted.getUTCDate() + Math.max(1, Math.round(days)));
+  return shifted.toISOString().slice(0, 10);
 }
 
 /**
  * Map a normalized Shopify order + shop settings into an `IssueInvoiceInput` payload for ezPay.
+ * Throws `OrderInvoiceValidationError` when buyer explicitly selected an invoice type/carrier
+ * with invalid UBN, mobile barcode, citizen certificate, or donation love code.
  */
 export function mapShopifyOrderToEzPayIssue(
   order: NormalizedShopifyOrder,
   settings: ShopInvoiceMappingSettings,
   merchantOrderNo: string,
   overrideAttrs?: Partial<ParsedInvoiceAttributes>,
+  nowDate: Date = new Date(),
 ): IssueInvoiceInput {
   const parsedAttrs = {
     ...parseOrderInvoiceAttributes(order.attributes),
@@ -410,7 +428,7 @@ export function mapShopifyOrderToEzPayIssue(
     taxAmt = totalAmt - amt;
   }
 
-  // Determine B2B vs B2C and Carrier / LoveCode / PrintFlag mutual exclusion
+  // Determine B2B vs B2C and strictly validate explicit customer selections
   let category: "B2B" | "B2C" = "B2C";
   let buyerUbn = "";
   let buyerName = (parsedAttrs.buyerName || order.customerName || "消費者").trim();
@@ -420,16 +438,24 @@ export function mapShopifyOrderToEzPayIssue(
   let printFlag: "Y" | "N" = "N";
   let kioskPrintFlag: "" | "1" = "";
 
-  const ubnCheck = parsedAttrs.buyerUbn
-    ? validateTaiwanUbn(parsedAttrs.buyerUbn)
-    : { valid: false, normalized: "" };
+  if (parsedAttrs.invoiceType === "company") {
+    const ubnCheck = validateTaiwanUbn(parsedAttrs.buyerUbn);
+    if (!ubnCheck.valid) {
+      throw new OrderInvoiceValidationError(
+        "INVALID_BUYER_UBN",
+        ubnCheck.error ?? "買受人選擇公司戶三聯式發票，但統一編號格式或檢查碼錯誤",
+      );
+    }
+    if (!parsedAttrs.buyerName.trim()) {
+      throw new OrderInvoiceValidationError(
+        "MISSING_COMPANY_NAME",
+        "買受人選擇公司戶三聯式發票，但未填寫公司抬頭",
+      );
+    }
 
-  if (parsedAttrs.invoiceType === "company" && ubnCheck.valid) {
     category = "B2B";
     buyerUbn = ubnCheck.normalized;
-    buyerName = Array.from(buyerName || `統編 ${buyerUbn}`)
-      .slice(0, 60)
-      .join("");
+    buyerName = Array.from(parsedAttrs.buyerName.trim()).slice(0, 60).join("");
     // ezPay B2B rules: PrintFlag must be Y; CarrierType / LoveCode must be empty
     printFlag = "Y";
     carrierType = "";
@@ -441,39 +467,50 @@ export function mapShopifyOrderToEzPayIssue(
 
     if (parsedAttrs.invoiceType === "donate") {
       const loveCheck = validateLoveCodeFormat(parsedAttrs.loveCode);
-      if (loveCheck.valid) {
-        loveCode = loveCheck.normalized;
-        printFlag = "N";
+      if (!loveCheck.valid) {
+        throw new OrderInvoiceValidationError(
+          "INVALID_LOVE_CODE",
+          loveCheck.error ?? "買受人選擇捐贈發票，但愛心碼格式錯誤（須為 3~7 碼數字）",
+        );
       }
-    }
-
-    if (!loveCode) {
-      if (parsedAttrs.carrierType === "0") {
-        const mobileCheck = validateMobileBarcodeFormat(parsedAttrs.carrierNum);
-        if (mobileCheck.valid) {
-          carrierType = "0";
-          carrierNum = mobileCheck.normalized;
-          printFlag = "N";
-        }
-      } else if (parsedAttrs.carrierType === "1") {
-        const certCheck = validateCitizenCertFormat(parsedAttrs.carrierNum);
-        if (certCheck.valid) {
-          carrierType = "1";
-          carrierNum = certCheck.normalized;
-          printFlag = "N";
-        }
-      } else if (parsedAttrs.carrierType === "2") {
+      loveCode = loveCheck.normalized;
+      printFlag = "N";
+    } else if (parsedAttrs.carrierType === "0") {
+      const mobileCheck = validateMobileBarcodeFormat(parsedAttrs.carrierNum);
+      if (!mobileCheck.valid) {
+        throw new OrderInvoiceValidationError(
+          "INVALID_MOBILE_BARCODE",
+          mobileCheck.error ?? "買受人選擇手機條碼載具，但手機條碼格式錯誤",
+        );
+      }
+      carrierType = "0";
+      carrierNum = mobileCheck.normalized;
+      printFlag = "N";
+    } else if (parsedAttrs.carrierType === "1") {
+      const certCheck = validateCitizenCertFormat(parsedAttrs.carrierNum);
+      if (!certCheck.valid) {
+        throw new OrderInvoiceValidationError(
+          "INVALID_CITIZEN_CERT",
+          certCheck.error ?? "買受人選擇自然人憑證載具，但條碼格式錯誤",
+        );
+      }
+      carrierType = "1";
+      carrierNum = certCheck.normalized;
+      printFlag = "N";
+    } else if (parsedAttrs.carrierType === "2") {
+      // ezPay CarrierType=2 requires a valid BuyerEmail; if order has no email (e.g. phone-only checkout), fall back to paper invoice instead of fabricating a fake email
+      if (order.email) {
         carrierType = "2";
-        carrierNum = (parsedAttrs.carrierNum || order.email || order.shopifyOrderId)
-          .trim()
-          .slice(0, 50);
+        carrierNum = (parsedAttrs.carrierNum || order.email).trim().slice(0, 50);
         printFlag = "N";
         kioskPrintFlag = "1";
+      } else {
+        printFlag = "Y";
       }
     }
 
-    // Fallback when no explicit valid carrier/loveCode was provided
-    if (!loveCode && !carrierType) {
+    // Fallback when no explicit carrier/loveCode was chosen
+    if (!loveCode && !carrierType && printFlag !== "Y") {
       if (parsedAttrs.printFlag === "Y" || settings.defaultB2cCarrierMode === "print") {
         printFlag = "Y";
       } else if (order.email) {
@@ -487,10 +524,7 @@ export function mapShopifyOrderToEzPayIssue(
     }
   }
 
-  // ezPay requires BuyerEmail when CarrierType === "2"
-  const buyerEmail =
-    order.email ||
-    (carrierType === "2" ? `${merchantOrderNo}@no-email.shopify.local` : "");
+  const buyerEmail = order.email.trim();
 
   // Build item list (B2C uses tax-inclusive prices summing to TotalAmt; B2B uses tax-exclusive summing to Amt)
   const rawItems: Array<{ title: string; count: number; targetLineTotal: number; unit?: string }> =
@@ -523,7 +557,7 @@ export function mapShopifyOrderToEzPayIssue(
     status = "0";
   } else if (settings.issueMode === "scheduled") {
     status = "3";
-    createStatusTime = addDaysYyyyMmDd(new Date(), settings.scheduleDays || 7);
+    createStatusTime = addDaysTaiwanYyyyMmDd(nowDate, settings.scheduleDays || 7);
   }
 
   return {
@@ -563,6 +597,8 @@ export function buildAllowanceInput(params: {
   invoiceNumber: string;
   merchantOrderNo: string;
   category: "B2B" | "B2C";
+  taxType?: "1" | "2" | "3" | "9" | string;
+  taxRate?: number;
   refundAmount: number;
   itemName?: string;
   buyerEmail?: string;
@@ -572,7 +608,13 @@ export function buildAllowanceInput(params: {
   const cleanName = sanitizeItemTitle(params.itemName || "訂單退款折讓");
 
   if (params.category === "B2B") {
-    const untaxed = Math.round(totalAmt / 1.05);
+    const effectiveTaxType = params.taxType ?? "1";
+    const effectiveTaxRate =
+      effectiveTaxType === "1" ? (params.taxRate ?? 5) : 0;
+    const untaxed =
+      effectiveTaxRate > 0
+        ? Math.round(totalAmt / (1 + effectiveTaxRate / 100))
+        : totalAmt;
     const taxAmt = totalAmt - untaxed;
     return {
       invoiceNo: params.invoiceNumber,

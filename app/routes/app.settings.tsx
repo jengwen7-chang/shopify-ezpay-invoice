@@ -232,7 +232,7 @@ export default function SettingsPage() {
                       },
                     ]}
                   />
-                  {issueMode === "scheduled" && (
+                  {issueMode === "scheduled" ? (
                     <TextField
                       label="預約開立延後天數"
                       name="scheduleDays"
@@ -241,6 +241,12 @@ export default function SettingsPage() {
                       onChange={setScheduleDays}
                       helpText="例如 7 天後自動開立（對應鑑賞期）"
                       autoComplete="off"
+                    />
+                  ) : (
+                    <input
+                      type="hidden"
+                      name="scheduleDays"
+                      value={scheduleDays}
                     />
                   )}
                   <Checkbox

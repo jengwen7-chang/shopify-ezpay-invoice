@@ -1,4 +1,9 @@
 (function () {
+  const CHECKOUT_TRIGGER_SELECTOR =
+    'button[name="checkout"], input[name="checkout"], [data-checkout-button], a[href*="/checkout"]';
+
+  const widgetControllers = new Map();
+
   function isValidMobileBarcode(val) {
     return /^\/[0-9A-Z+\-.]{7}$/.test((val || "").trim().toUpperCase());
   }
@@ -21,6 +26,18 @@
       sum += Math.floor(p / 10) + (p % 10);
     }
     return sum % 5 === 0 || (ubn[6] === "7" && (sum + 1) % 5 === 0);
+  }
+
+  function getActiveControllers() {
+    const active = [];
+    for (const [root, ctrl] of widgetControllers.entries()) {
+      if (!root.isConnected) {
+        widgetControllers.delete(root);
+      } else {
+        active.push(ctrl);
+      }
+    }
+    return active;
   }
 
   function initWidget(root) {
@@ -53,6 +70,11 @@
       lovecode: root.querySelector('[data-status="lovecode"]'),
       save: root.querySelector('[data-status="save"]'),
     };
+
+    let saveTimer = null;
+    let isDirty = false;
+    let inFlightSync = null;
+    let lastSyncedPayloadJson = "";
 
     function setMsg(el, text, isOk) {
       if (!el) return;
@@ -115,26 +137,63 @@
       return attrs;
     }
 
-    let saveTimer = null;
     async function syncCartAttributes() {
       const attributes = buildAttributesPayload();
-      try {
-        const res = await fetch("/cart/update.js", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ attributes }),
-        });
-        if (res.ok) {
-          setMsg(statusEls.save, "發票資訊已同步至購物車", true);
+      const payloadJson = JSON.stringify(attributes);
+
+      const task = (async () => {
+        try {
+          const res = await fetch("/cart/update.js", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ attributes }),
+          });
+          if (res.ok) {
+            lastSyncedPayloadJson = payloadJson;
+            if (JSON.stringify(buildAttributesPayload()) === payloadJson) {
+              isDirty = false;
+            }
+            setMsg(statusEls.save, "發票資訊已同步至購物車", true);
+            return true;
+          }
+          setMsg(statusEls.save, "無法同步發票資訊，請稍後再試", false);
+          return false;
+        } catch {
+          setMsg(statusEls.save, "無法同步發票資訊，請稍後再試", false);
+          return false;
         }
-      } catch {
-        setMsg(statusEls.save, "無法同步發票資訊，請稍後再試", false);
+      })();
+
+      inFlightSync = task;
+      try {
+        return await task;
+      } finally {
+        if (inFlightSync === task) {
+          inFlightSync = null;
+        }
       }
     }
 
     function scheduleSync() {
+      isDirty = true;
       clearTimeout(saveTimer);
-      saveTimer = setTimeout(syncCartAttributes, 250);
+      saveTimer = setTimeout(() => {
+        saveTimer = null;
+        void syncCartAttributes();
+      }, 250);
+    }
+
+    async function flushSync() {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      if (inFlightSync) {
+        await inFlightSync;
+      }
+      const currentJson = JSON.stringify(buildAttributesPayload());
+      if (isDirty || currentJson !== lastSyncedPayloadJson) {
+        return syncCartAttributes();
+      }
+      return true;
     }
 
     function validateClientInputs() {
@@ -256,19 +315,6 @@
       });
     }
 
-    // Intercept checkout submission if fields are invalid
-    const checkoutButtons = document.querySelectorAll('button[name="checkout"], a[href*="/checkout"]');
-    checkoutButtons.forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        if (!validateClientInputs()) {
-          e.preventDefault();
-          root.scrollIntoView({ behavior: "smooth", block: "center" });
-          return;
-        }
-        await syncCartAttributes();
-      });
-    });
-
     // Hydrate from existing cart attributes on load
     fetch("/cart.js")
       .then((r) => r.json())
@@ -297,13 +343,109 @@
         }
         if (!attrs.ezpay_invoice_type) {
           scheduleSync();
+        } else {
+          lastSyncedPayloadJson = JSON.stringify(buildAttributesPayload());
         }
       })
       .catch(() => {
         setSelectedType(root.dataset.defaultType || "personal");
         refreshCarrierInputs();
       });
+
+    widgetControllers.set(root, {
+      validateClientInputs,
+      needsSync: () =>
+        isDirty ||
+        Boolean(inFlightSync) ||
+        JSON.stringify(buildAttributesPayload()) !== lastSyncedPayloadJson,
+      flushSync,
+      scrollToWidget: () =>
+        root.scrollIntoView({ behavior: "smooth", block: "center" }),
+    });
   }
+
+  async function interceptCheckoutNavigation(event, triggerEl, submitForm) {
+    const controllers = getActiveControllers();
+    if (controllers.length === 0) return;
+
+    const markerTarget = triggerEl || submitForm;
+    if (markerTarget && markerTarget.dataset && markerTarget.dataset.ezpayBypass === "1") {
+      delete markerTarget.dataset.ezpayBypass;
+      return;
+    }
+
+    for (const ctrl of controllers) {
+      if (!ctrl.validateClientInputs()) {
+        event.preventDefault();
+        event.stopPropagation();
+        ctrl.scrollToWidget();
+        return;
+      }
+    }
+
+    const needsFlush = controllers.some((c) => c.needsSync());
+    if (!needsFlush) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const results = await Promise.all(controllers.map((c) => c.flushSync()));
+    if (results.some((ok) => !ok)) {
+      return;
+    }
+
+    if (markerTarget && markerTarget.dataset) {
+      markerTarget.dataset.ezpayBypass = "1";
+    }
+
+    if (triggerEl && triggerEl.tagName === "A" && triggerEl.href) {
+      window.location.assign(triggerEl.href);
+    } else if (
+      submitForm &&
+      typeof submitForm.requestSubmit === "function"
+    ) {
+      submitForm.requestSubmit(
+        triggerEl && submitForm.contains(triggerEl) ? triggerEl : undefined,
+      );
+    } else if (triggerEl && typeof triggerEl.click === "function") {
+      triggerEl.click();
+    } else if (submitForm && typeof submitForm.submit === "function") {
+      submitForm.submit();
+    }
+  }
+
+  // Document-level capture listeners also cover dynamic AJAX cart drawers
+  document.addEventListener(
+    "click",
+    (event) => {
+      const target = event.target;
+      if (!target || typeof target.closest !== "function") return;
+      const triggerEl = target.closest(CHECKOUT_TRIGGER_SELECTOR);
+      if (!triggerEl) return;
+      void interceptCheckoutNavigation(event, triggerEl, triggerEl.form || null);
+    },
+    true,
+  );
+
+  document.addEventListener(
+    "submit",
+    (event) => {
+      const form = event.target;
+      if (!form || form.tagName !== "FORM") return;
+      const action = (form.getAttribute("action") || "").toLowerCase();
+      const submitter = event.submitter || null;
+      const isCheckoutSubmitter =
+        submitter &&
+        typeof submitter.matches === "function" &&
+        submitter.matches(CHECKOUT_TRIGGER_SELECTOR);
+      const isDirectCheckoutForm = action.includes("/checkout");
+      if (!isCheckoutSubmitter && !isDirectCheckoutForm) return;
+      void interceptCheckoutNavigation(event, submitter, form);
+    },
+    true,
+  );
 
   function boot() {
     document.querySelectorAll('[id^="ezpay-cart-invoice-"]').forEach(initWidget);
@@ -313,5 +455,13 @@
     document.addEventListener("DOMContentLoaded", boot);
   } else {
     boot();
+  }
+
+  if (typeof MutationObserver === "function" && document.documentElement) {
+    const observer = new MutationObserver(() => boot());
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
   }
 })();

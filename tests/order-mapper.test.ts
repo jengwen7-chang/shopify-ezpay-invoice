@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  OrderInvoiceValidationError,
+  addDaysTaiwanYyyyMmDd,
   buildAllowanceInput,
   buildMerchantOrderNo,
   mapShopifyOrderToEzPayIssue,
@@ -192,5 +194,82 @@ describe("order-mapper", () => {
       refundAmount: 1050,
     });
     expect(Number(b2b.itemAmt) + Number(b2b.itemTaxAmt)).toBe(1050);
+
+    // Zero-tax / tax-free B2B allowance must not divide by 1.05
+    const b2bZeroTax = buildAllowanceInput({
+      invoiceNumber: "AB12345680",
+      merchantOrderNo: "SH1003",
+      category: "B2B",
+      taxType: "2",
+      taxRate: 0,
+      refundAmount: 1000,
+    });
+    expect(b2bZeroTax.itemAmt).toBe("1000");
+    expect(b2bZeroTax.itemTaxAmt).toBe("0");
+  });
+
+  it("throws OrderInvoiceValidationError instead of silently downgrading invalid company UBN or invalid carrier", () => {
+    const invalidUbnOrder = normalizeRestOrderWebhook({
+      id: 5912345678910,
+      name: "#1010",
+      email: "corp@example.com",
+      current_total_price: "500",
+      line_items: [{ title: "商品A", quantity: 1, price: "500" }],
+      note_attributes: [
+        { name: "ezpay_invoice_type", value: "company" },
+        { name: "ezpay_buyer_ubn", value: "12345678" },
+        { name: "ezpay_buyer_name", value: "錯誤統編公司" },
+      ],
+    });
+
+    expect(() =>
+      mapShopifyOrderToEzPayIssue(invalidUbnOrder, baseSettings, "SH1010"),
+    ).toThrowError(OrderInvoiceValidationError);
+
+    const invalidBarcodeOrder = normalizeRestOrderWebhook({
+      id: 5912345678911,
+      name: "#1011",
+      email: "user@example.com",
+      current_total_price: "500",
+      line_items: [{ title: "商品A", quantity: 1, price: "500" }],
+      note_attributes: [
+        { name: "ezpay_invoice_type", value: "personal" },
+        { name: "ezpay_carrier_type", value: "0" },
+        { name: "ezpay_carrier_num", value: "BADCODE" },
+      ],
+    });
+
+    expect(() =>
+      mapShopifyOrderToEzPayIssue(invalidBarcodeOrder, baseSettings, "SH1011"),
+    ).toThrowError(OrderInvoiceValidationError);
+  });
+
+  it("calculates CreateStatusTime in Taiwan timezone (UTC+8) for early-morning Taiwan orders", () => {
+    // 2026-12-08 01:30:00 Asia/Taipei == 2026-12-07T17:30:00.000Z UTC
+    const earlyMorningTaipei = new Date("2026-12-07T17:30:00.000Z");
+    expect(addDaysTaiwanYyyyMmDd(earlyMorningTaipei, 7)).toBe("2026-12-15");
+  });
+
+  it("falls back to paper invoice without fabricating fake email when order has no email", () => {
+    const phoneOnlyOrder = normalizeRestOrderWebhook({
+      id: 5912345678912,
+      name: "#1012",
+      email: "",
+      current_total_price: "500",
+      line_items: [{ title: "商品A", quantity: 1, price: "500" }],
+      note_attributes: [
+        { name: "ezpay_invoice_type", value: "personal" },
+        { name: "ezpay_carrier_type", value: "2" },
+      ],
+    });
+
+    const mapped = mapShopifyOrderToEzPayIssue(
+      phoneOnlyOrder,
+      baseSettings,
+      "SH1012",
+    );
+    expect(mapped.buyerEmail).toBe("");
+    expect(mapped.carrierType).toBe("");
+    expect(mapped.printFlag).toBe("Y");
   });
 });

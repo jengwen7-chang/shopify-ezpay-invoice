@@ -111,11 +111,36 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (!order) {
         return { ok: false, message: `找不到訂單 ID: ${orderId}` };
       }
+
+      const existingActive = await prisma.invoiceRecord.findFirst({
+        where: {
+          shop: session.shop,
+          shopifyOrderId: order.shopifyOrderId,
+          status: {
+            in: [
+              "ISSUED",
+              "WAITING_TRIGGER",
+              "SCHEDULED",
+              "ALLOWANCE_PARTIAL",
+              "ALLOWANCE_FULL",
+            ],
+          },
+        },
+        orderBy: { createdAt: "desc" },
+      });
+
+      if (existingActive) {
+        return {
+          ok: false,
+          message: `訂單 ${order.orderName} 已有有效發票紀錄（狀態：${existingActive.status}，號碼：${existingActive.invoiceNumber ?? "待觸發/預約"}），為避免重複開立已攔截。`,
+        };
+      }
+
       const record = await issueInvoiceForOrder({
         shop: session.shop,
         admin,
         order,
-        forceRetry: true,
+        forceRetry: false,
       });
       if (record.status === "FAILED") {
         return {
@@ -203,6 +228,33 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const existing = await prisma.invoiceRecord.findFirstOrThrow({
         where: { id, shop: session.shop },
       });
+      if (!["FAILED", "VOIDED", "CANCELLED"].includes(existing.status)) {
+        return {
+          ok: false,
+          message: `此紀錄目前狀態為 ${existing.status}，不可執行重新開立`,
+        };
+      }
+      const activeSibling = await prisma.invoiceRecord.findFirst({
+        where: {
+          shop: session.shop,
+          shopifyOrderId: existing.shopifyOrderId,
+          status: {
+            in: [
+              "ISSUED",
+              "WAITING_TRIGGER",
+              "SCHEDULED",
+              "ALLOWANCE_PARTIAL",
+              "ALLOWANCE_FULL",
+            ],
+          },
+        },
+      });
+      if (activeSibling) {
+        return {
+          ok: false,
+          message: `同訂單已有有效發票（${activeSibling.invoiceNumber ?? activeSibling.status}），不可重複開立`,
+        };
+      }
       const order = await fetchShopifyOrderById(admin, existing.shopifyOrderId);
       if (!order) {
         return { ok: false, message: "找不到對應的 Shopify 訂單" };
@@ -237,6 +289,10 @@ function statusBadge(status: string) {
       return <Badge tone="info">預約開立</Badge>;
     case "VOIDED":
       return <Badge tone="critical">已作廢</Badge>;
+    case "CANCELLED":
+      return <Badge>已取消待開立</Badge>;
+    case "CANCEL_PENDING_MANUAL":
+      return <Badge tone="critical">待手動取消預約</Badge>;
     case "ALLOWANCE_PARTIAL":
       return <Badge tone="warning">部分折讓</Badge>;
     case "ALLOWANCE_FULL":
@@ -418,6 +474,11 @@ export default function InvoicesDashboard() {
                           { label: "部分折讓", value: "ALLOWANCE_PARTIAL" },
                           { label: "全額折讓", value: "ALLOWANCE_FULL" },
                           { label: "已作廢", value: "VOIDED" },
+                          { label: "已取消待開立", value: "CANCELLED" },
+                          {
+                            label: "待手動取消預約",
+                            value: "CANCEL_PENDING_MANUAL",
+                          },
                           { label: "開立失敗", value: "FAILED" },
                         ]}
                       />
@@ -582,7 +643,9 @@ export default function InvoicesDashboard() {
                           </Button>
                         )}
 
-                        {(inv.status === "FAILED" || inv.status === "VOIDED") && (
+                        {(inv.status === "FAILED" ||
+                          inv.status === "VOIDED" ||
+                          inv.status === "CANCELLED") && (
                           <Form method="post">
                             <input
                               type="hidden"

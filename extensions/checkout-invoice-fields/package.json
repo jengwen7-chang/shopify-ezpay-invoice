@@ -3,13 +3,15 @@
   "private": true,
   "version": "1.0.0",
   "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
   "dependencies": {
-    "react": "^18.3.1",
+    "@preact/signals": "^2.0.0",
     "@shopify/ui-extensions": "2025.10.x",
-    "@shopify/ui-extensions-react": "2025.10.x"
+    "preact": "^10.24.0"
   },
   "devDependencies": {
-    "@types/react": "^18.3.12",
     "typescript": "^5.7.3"
   }
 }

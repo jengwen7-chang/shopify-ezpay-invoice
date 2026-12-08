@@ -1,6 +1,7 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { validateLoveCodeFormat } from "~/services/ezpay/validators";
 import { verifyCarrierForShop } from "~/services/invoice-workflow.server";
+import { checkRateLimit, getClientIp } from "~/services/rate-limit.server";
 import { getOrCreateShopSettings } from "~/services/settings.server";
 import { authenticate } from "~/shopify.server";
 
@@ -8,6 +9,22 @@ async function handleVerify(request: Request, loveCode: string) {
   const { session } = await authenticate.public.appProxy(request);
   const shop =
     session?.shop ?? new URL(request.url).searchParams.get("shop") ?? "";
+
+  const rl = checkRateLimit(`proxy:lovecode:${shop}:${getClientIp(request)}`);
+  if (!rl.allowed) {
+    return Response.json(
+      {
+        ok: false,
+        validFormat: true,
+        isExist: "N",
+        message: "驗證請求過於頻繁，請稍後再試",
+      },
+      {
+        status: 429,
+        headers: { "Retry-After": String(rl.retryAfterSeconds) },
+      },
+    );
+  }
 
   const formatCheck = validateLoveCodeFormat(loveCode);
   if (!formatCheck.valid) {
