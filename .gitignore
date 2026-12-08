@@ -9,3 +9,5 @@ prisma/dev.sqlite-journal
 *.db
 .DS_Store
 dist/
+.shopify/
+extensions/**/shopify.d.ts

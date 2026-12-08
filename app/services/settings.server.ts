@@ -1,7 +1,10 @@
 import prisma from "~/db.server";
 import { decryptSecret, encryptSecret } from "./crypto-store.server";
 import type { EzPayConfig, EzPayEnvironment } from "./ezpay/types";
-import { credentialAvailability } from "./settings-form";
+import {
+  credentialAvailability,
+  selectCredentialSource,
+} from "./settings-form";
 
 export interface ShopSettingsView {
   shop: string;
@@ -9,6 +12,7 @@ export interface ShopSettingsView {
   ezpayMerchantId: string;
   hasHashKey: boolean;
   hasHashIv: boolean;
+  configured: boolean;
   autoIssueTrigger: string;
   issueMode: string;
   scheduleDays: number;
@@ -57,6 +61,7 @@ export async function getShopSettingsView(shop: string): Promise<ShopSettingsVie
     ezpayMerchantId: credentials.ezpayMerchantId,
     hasHashKey: credentials.hasHashKey,
     hasHashIv: credentials.hasHashIv,
+    configured: credentials.configured,
     autoIssueTrigger: record.autoIssueTrigger,
     issueMode: record.issueMode,
     scheduleDays: record.scheduleDays,
@@ -123,13 +128,9 @@ export async function getDecryptedEzPayConfig(
   shop: string,
 ): Promise<EzPayConfig | null> {
   const record = await prisma.shopSettings.findUnique({ where: { shop } });
+  const source = selectCredentialSource(record, process.env);
 
-  if (
-    record &&
-    record.ezpayMerchantId.trim() &&
-    record.ezpayHashKeyEnc &&
-    record.ezpayHashIvEnc
-  ) {
+  if (source === "database" && record) {
     return {
       environment:
         record.ezpayEnvironment === "production" ? "production" : "sandbox",
@@ -139,17 +140,13 @@ export async function getDecryptedEzPayConfig(
     };
   }
 
-  // Optional local/dev env fallback
-  const envMerchantId = process.env.EZPAY_MERCHANT_ID?.trim();
-  const envHashKey = process.env.EZPAY_HASH_KEY?.trim();
-  const envHashIv = process.env.EZPAY_HASH_IV?.trim();
-  if (envMerchantId && envHashKey && envHashIv) {
+  if (source === "single-store-env") {
     return {
       environment:
         process.env.EZPAY_ENVIRONMENT === "production" ? "production" : "sandbox",
-      merchantId: envMerchantId,
-      hashKey: envHashKey,
-      hashIv: envHashIv,
+      merchantId: process.env.EZPAY_MERCHANT_ID!.trim(),
+      hashKey: process.env.EZPAY_HASH_KEY!.trim(),
+      hashIv: process.env.EZPAY_HASH_IV!.trim(),
     };
   }
 

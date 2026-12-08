@@ -1,0 +1,10 @@
+# Tells Shopify CLI how to start this app.
+# The root package.json "dev" script is `shopify app dev`. Without this file
+# the CLI's default web command is `npm run dev`, so `shopify app dev` starts
+# itself again and never reaches the React Router server.
+name = "app"
+roles = ["frontend", "backend"]
+
+[commands]
+predev = "npx prisma generate"
+dev = "npx react-router dev"
