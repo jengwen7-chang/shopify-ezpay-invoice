@@ -8,8 +8,17 @@ import type {
   VerifyLoveCodeResult,
 } from "./ezpay/types";
 import { confirmInvoiceRecord } from "./invoice-issue.server";
+import {
+  allowanceConfirmImmediately,
+  needsManualHint,
+  nextTaiwanVoidRetryAt,
+  orderIsShipped,
+  remainAfterAllowanceTouch,
+  voidFailureDisposition,
+  VOID_RETRY_LIMIT,
+} from "./invoice-policy";
 import { buildAllowanceInput } from "./order-mapper";
-import { getDecryptedEzPayConfig } from "./settings.server";
+import { getDecryptedEzPayConfig, getOrCreateShopSettings } from "./settings.server";
 import {
   type AdminGraphqlClient,
   syncInvoiceToShopifyOrder,
@@ -43,15 +52,39 @@ export function parseRemainAmt(raw: unknown, fallback: number): number {
     : safeFallback;
 }
 
-async function requireEzPayClient(shop: string): Promise<{
+async function requireEzPayClient(
+  shop: string,
+  record?: { environment?: string | null; merchantId?: string | null },
+  injected?: EzPayClient,
+): Promise<{
   client: EzPayClient;
   config: EzPayConfig;
 }> {
+  if (injected) {
+    const channel = injected.describeChannel();
+    return {
+      client: injected,
+      config: {
+        environment: channel.environment,
+        merchantId: channel.merchantId,
+        hashKey: "",
+        hashIv: "",
+      },
+    };
+  }
   const config = await getDecryptedEzPayConfig(shop);
   if (!config) {
     throw new Error(
       "尚未設定 ezPay 商店代號、HashKey 或 HashIV，請先至「設定」頁面完成配置。",
     );
+  }
+  if (record?.environment === "sandbox" || record?.environment === "production") {
+    const scoped: EzPayConfig = {
+      ...config,
+      environment: record.environment,
+      merchantId: record.merchantId?.trim() || config.merchantId,
+    };
+    return { client: new EzPayClient(scoped), config: scoped };
   }
   return { client: new EzPayClient(config), config };
 }
@@ -116,6 +149,7 @@ export async function voidInvoiceRecord(params: {
   admin?: AdminGraphqlClient;
   invoiceRecordId: string;
   reason: string;
+  ezPayClient?: EzPayClient;
 }): Promise<InvoiceRecord> {
   const existing = await prisma.invoiceRecord.findFirstOrThrow({
     where: { id: params.invoiceRecordId, shop: params.shop },
@@ -128,18 +162,56 @@ export async function voidInvoiceRecord(params: {
     return existing;
   }
 
-  const { client } = await requireEzPayClient(params.shop);
+  const { client } = await requireEzPayClient(params.shop, existing, params.ezPayClient);
   const res = await client.invalidInvoice({
     invoiceNumber: existing.invoiceNumber,
     invalidReason: params.reason || "訂單取消",
   });
 
   if (res.status !== "SUCCESS") {
+    const disposition = voidFailureDisposition(res.status);
+    const detail = res.errorDescription ?? res.message;
+    if (disposition === "manual") {
+      return prisma.invoiceRecord.update({
+        where: { id: existing.id },
+        data: {
+          status: "NEEDS_MANUAL",
+          lastErrorCode: res.status,
+          lastErrorMessage: `${detail} ${needsManualHint(existing.remainAmt)}`,
+          rawResponseJson: res.rawText,
+        },
+      });
+    }
+    if (disposition === "retry_next_day") {
+      const nextCount = existing.voidRetryCount + 1;
+      if (nextCount >= VOID_RETRY_LIMIT) {
+        return prisma.invoiceRecord.update({
+          where: { id: existing.id },
+          data: {
+            status: "NEEDS_MANUAL",
+            voidRetryCount: nextCount,
+            lastErrorCode: res.status,
+            lastErrorMessage: `${detail} 已重試 ${VOID_RETRY_LIMIT} 次仍無法作廢。${needsManualHint(existing.remainAmt)}`,
+            rawResponseJson: res.rawText,
+          },
+        });
+      }
+      return prisma.invoiceRecord.update({
+        where: { id: existing.id },
+        data: {
+          voidRetryCount: nextCount,
+          voidRetryAfter: nextTaiwanVoidRetryAt(new Date()),
+          lastErrorCode: res.status,
+          lastErrorMessage: `${detail} 已排程隔日再作廢。`,
+          rawResponseJson: res.rawText,
+        },
+      });
+    }
     return prisma.invoiceRecord.update({
       where: { id: existing.id },
       data: {
         lastErrorCode: res.status,
-        lastErrorMessage: res.errorDescription ?? res.message,
+        lastErrorMessage: detail,
         rawResponseJson: res.rawText,
       },
     });
@@ -171,6 +243,7 @@ export async function handleOrderCancelledInvoice(params: {
   admin?: AdminGraphqlClient;
   shopifyOrderId: string;
   reason?: string;
+  fulfillmentStatus?: string | null;
 }): Promise<InvoiceRecord | null> {
   const reason = params.reason || "訂單取消";
 
@@ -284,13 +357,29 @@ export async function handleOrderCancelledInvoice(params: {
     }
   }
 
+  if (
+    orderIsShipped(params.fulfillmentStatus) &&
+    (target.status === "ISSUED" || target.status === "ALLOWANCE_PARTIAL")
+  ) {
+    const manual = await prisma.invoiceRecord.update({
+      where: { id: target.id },
+      data: {
+        status: "NEEDS_MANUAL",
+        lastErrorCode: "SHIPPED_CANCEL",
+        lastErrorMessage: `訂單已出貨後取消，不自動作廢。待人工：退貨折讓或作廢。${needsManualHint(target.remainAmt)}`,
+      },
+    });
+    await syncInvoiceToShopifyOrder(params.admin, manual.shopifyOrderId, manual);
+    return manual;
+  }
+
   if (target.status === "ALLOWANCE_PARTIAL") {
     const cannotVoid = await prisma.invoiceRecord.update({
       where: { id: target.id },
       data: {
+        status: "NEEDS_MANUAL",
         lastErrorCode: "LIB10007",
-        lastErrorMessage:
-          "訂單已取消，但此發票已執行過部分折讓無法作廢，請對剩餘金額開立折讓單",
+        lastErrorMessage: `訂單已取消，但此發票已有折讓無法作廢。${needsManualHint(target.remainAmt)}`,
       },
     });
     await syncInvoiceToShopifyOrder(
@@ -322,6 +411,7 @@ export async function handleOrderRefundAllowance(params: {
   shopifyOrderId: string;
   shopifyRefundId?: string;
   refundAmount: number;
+  itemName?: string;
 }): Promise<AllowanceRecord | null> {
   if (params.shopifyRefundId) {
     const duplicate = await prisma.allowanceRecord.findFirst({
@@ -399,14 +489,24 @@ export async function handleOrderRefundAllowance(params: {
       return null;
     }
 
-    const cappedAmount = Math.min(Math.round(params.refundAmount), availableAmt);
+    const requested = Math.round(params.refundAmount);
+    const cappedAmount = Math.min(requested, availableAmt);
+    if (requested > availableAmt) {
+      await prisma.invoiceRecord.update({
+        where: { id: invoice.id },
+        data: {
+          warningCode: "REFUND_EXCEEDS_REMAIN",
+          lastErrorMessage: `退款 $${requested} 超過可折讓餘額 $${availableAmt}，已先就餘額開立折讓。`,
+        },
+      });
+    }
+    if (cappedAmount <= 0) return null;
     return createAllowanceRecord({
       shop: params.shop,
       admin: params.admin,
       invoiceRecordId: invoice.id,
       amount: cappedAmount,
-      itemName: "訂單退款折讓",
-      confirmImmediately: true,
+      itemName: params.itemName || "訂單退款折讓",
       shopifyRefundId: params.shopifyRefundId,
     });
   }
@@ -424,7 +524,7 @@ export async function syncInvoiceStatus(params: {
     include: { allowances: true },
   });
 
-  const { client } = await requireEzPayClient(params.shop);
+  const { client } = await requireEzPayClient(params.shop, existing);
   const res = await client.searchInvoice(
     existing.invoiceNumber && existing.randomNum
       ? {
@@ -543,8 +643,15 @@ export async function createAllowanceRecord(params: {
     );
   }
 
-  const confirmImmediately = params.confirmImmediately !== false;
-  const { client } = await requireEzPayClient(params.shop);
+  const shopSettings = await getOrCreateShopSettings(params.shop);
+  const confirmImmediately =
+    params.confirmImmediately ??
+    allowanceConfirmImmediately(
+      invoice.category === "B2B"
+        ? shopSettings.b2bAllowanceConfirmMode
+        : shopSettings.b2cAllowanceConfirmMode,
+    );
+  const { client } = await requireEzPayClient(params.shop, invoice);
   const input = buildAllowanceInput({
     invoiceNumber: invoice.invoiceNumber,
     merchantOrderNo: invoice.merchantOrderNo,
@@ -631,7 +738,7 @@ export async function touchAllowanceRecord(params: {
     throw new Error(`折讓狀態 (${allowance.status}) 不可執行確認或取消`);
   }
 
-  const { client } = await requireEzPayClient(params.shop);
+  const { client } = await requireEzPayClient(params.shop, allowance.invoiceRecord);
   const res = await client.touchAllowance({
     allowanceStatus: params.action,
     allowanceNo: allowance.allowanceNo,
@@ -650,11 +757,11 @@ export async function touchAllowanceRecord(params: {
     });
   }
 
-  const fallbackRemain =
-    params.action === "C"
-      ? Math.max(0, allowance.invoiceRecord.remainAmt - allowance.allowanceAmt)
-      : allowance.invoiceRecord.remainAmt;
-  const nextRemain = parseRemainAmt(res.result.RemainAmt, fallbackRemain);
+  const nextRemain = remainAfterAllowanceTouch(
+    params.action,
+    allowance.invoiceRecord.remainAmt,
+    allowance.allowanceAmt,
+  );
 
   const updatedAllowance = await prisma.allowanceRecord.update({
     where: { id: allowance.id },
@@ -705,7 +812,7 @@ export async function voidAllowanceRecord(params: {
     throw new Error("僅已確認的折讓單可執行作廢");
   }
 
-  const { client } = await requireEzPayClient(params.shop);
+  const { client } = await requireEzPayClient(params.shop, allowance.invoiceRecord);
   const res = await client.invalidAllowance({
     allowanceNo: allowance.allowanceNo,
     invalidReason: params.reason || "折讓作廢",
@@ -772,7 +879,7 @@ export async function resendInvoiceNotification(params: {
     throw new Error("發票尚未開立完成，無法補發通知信");
   }
 
-  const { client } = await requireEzPayClient(params.shop);
+  const { client } = await requireEzPayClient(params.shop, invoice);
   return client.sendInvoiceNotify({
     merchantOrderNo: invoice.merchantOrderNo,
     invoiceTransNo: invoice.invoiceTransNo,
@@ -801,7 +908,7 @@ export async function resendAllowanceNotification(params: {
     throw new Error("缺少折讓單號或原發票序號，無法補發折讓通知");
   }
 
-  const { client } = await requireEzPayClient(params.shop);
+  const { client } = await requireEzPayClient(params.shop, allowance.invoiceRecord);
   return client.sendAllowanceNotify({
     merchantOrderNo: allowance.merchantOrderNo,
     invoiceTransNo: allowance.invoiceRecord.invoiceTransNo,
@@ -834,4 +941,26 @@ export async function verifyCarrierForShop(params: {
     return client.checkBarCode(params.value);
   }
   return client.checkLoveCode(params.value);
+}
+
+/** LIB10009: the invoice is not at the Ministry yet. Try again the next day, up to three times. */
+export async function retryDueInvoiceVoids(now: Date = new Date()): Promise<number> {
+  const due = await prisma.invoiceRecord.findMany({
+    where: {
+      status: "ISSUED",
+      lastErrorCode: "LIB10009",
+      voidRetryCount: { gt: 0, lt: VOID_RETRY_LIMIT },
+      voidRetryAfter: { lte: now },
+    },
+    take: 20,
+    orderBy: { voidRetryAfter: "asc" },
+  });
+  for (const row of due) {
+    await voidInvoiceRecord({
+      shop: row.shop,
+      invoiceRecordId: row.id,
+      reason: row.voidReason || "訂單取消",
+    });
+  }
+  return due.length;
 }

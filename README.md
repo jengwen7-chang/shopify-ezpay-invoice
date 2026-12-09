@@ -165,6 +165,8 @@ EZPAY_HASH_IV=
 
 ## 部署
 
+發票確認、作廢隔日重試，以及每日對帳，都在同一個 Node 行程裡用計時器執行。主機必須一直開著，例如 Docker、Fly.io 或 Render 的 Web Service。只在有請求時才啟動的 serverless 函式不會跑這些計時器，待確認的發票就不會被自動查詢。若主機不能常駐，請設定 `CRON_SECRET`，用外部排程呼叫 `GET` 或 `POST /internal/confirm-pending-invoices`，標頭帶 `Authorization: Bearer <CRON_SECRET>`。
+
 1. 用下面其中一種方式把這個 Node 程式跑在公開的 HTTPS 網址上。
 2. 設定 `.env.example` 裡的變數。正式環境一定要有 `CREDENTIALS_ENCRYPTION_KEY` 和 `SHOPIFY_API_SECRET`。
 3. 把 `shopify.app.toml` 的 `application_url`、redirect URL 和 App Proxy URL 改成那個 HTTPS 網址（或在 Dev Dashboard 改）。

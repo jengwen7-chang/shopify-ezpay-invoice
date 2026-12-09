@@ -49,11 +49,13 @@ export function checkRateLimit(
 }
 
 export function getClientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    return forwarded.split(",")[0]?.trim() || "unknown";
-  }
-  return request.headers.get("cf-connecting-ip")?.trim() || "unknown";
+  const shopify = request.headers.get("x-shopify-client-ip")?.trim();
+  if (shopify) return shopify;
+  const fly = request.headers.get("fly-client-ip")?.trim();
+  if (fly) return fly;
+  const cloudflare = request.headers.get("cf-connecting-ip")?.trim();
+  if (cloudflare) return cloudflare;
+  return "unknown";
 }
 
 export function resetRateLimitBuckets(): void {

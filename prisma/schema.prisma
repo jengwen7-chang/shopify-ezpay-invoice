@@ -39,12 +39,32 @@ model ShopSettings {
   autoIssueTrigger      String   @default("orders_paid")
   issueMode             String   @default("immediate")
   scheduleDays          Int      @default(7)
-  autoVoidOnCancel      Boolean  @default(false)
+  autoVoidOnCancel      Boolean  @default(true)
   autoAllowanceOnRefund Boolean  @default(false)
   defaultTaxType        String   @default("1")
   defaultTaxRate        Float    @default(5)
+  /// 1 = 非經海關出口, 2 = 經海關出口. Required when defaultTaxType is 2.
+  defaultCustomsClearance String @default("")
   defaultB2cCarrierMode String   @default("ezpay_member")
   enableBarcodeVerify   Boolean  @default(true)
+  /// immediate = Status 1. wait = Status 0. Both categories default to immediate.
+  b2cAllowanceConfirmMode String @default("immediate")
+  b2bAllowanceConfirmMode String @default("immediate")
+  issuePausedReason     String?
+  /// include = current behavior. manual = do not auto-issue gift-card orders.
+  /// Accounting has not decided gift-card timing; default keeps today's behavior.
+  giftCardInvoiceMode   String   @default("include")
+  /// include_in_total = current behavior. exclude = subtract tips from the total.
+  /// Accounting has not decided tips; default keeps today's behavior.
+  tipHandling           String   @default("include_in_total")
+  /// current = existing redact behavior. anonymize_keep_invoice = scrub PII, keep invoices.
+  /// Legal review of retention versus deletion is still open.
+  redactMode            String   @default("current")
+  mixedTaxEnabled       Boolean  @default(false)
+  verifyBarcodeBeforeIssue Boolean @default(false)
+  invoiceChannelBackfilled Boolean @default(false)
+  lastReconcileAt       DateTime?
+  lastReconcileJson     String?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 }
@@ -54,7 +74,7 @@ model InvoiceRecord {
   shop             String
   shopifyOrderId   String
   shopifyOrderName String
-  merchantOrderNo  String            @unique
+  merchantOrderNo  String
   status           String            @default("PENDING")
   category         String            @default("B2C")
   buyerName        String            @default("")
@@ -84,6 +104,14 @@ model InvoiceRecord {
   qrcodeR          String?
   uploadStatus     String?
   createStatusTime String?
+  /// sandbox or production host this row was issued against.
+  environment      String            @default("sandbox")
+  /// ezPay MerchantID used for this row. Void and allowance use this, not a later setting.
+  merchantId       String            @default("")
+  printedAt        DateTime?
+  warningCode      String?
+  voidRetryCount   Int               @default(0)
+  voidRetryAfter   DateTime?
   issuedAt         DateTime?
   voidedAt         DateTime?
   voidReason       String?
@@ -95,6 +123,7 @@ model InvoiceRecord {
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
 
+  @@unique([environment, merchantId, merchantOrderNo])
   @@index([shop, shopifyOrderId])
   @@index([shop, status])
   @@index([status, updatedAt])

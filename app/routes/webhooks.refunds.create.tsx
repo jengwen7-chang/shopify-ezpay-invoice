@@ -1,4 +1,5 @@
 import type { ActionFunctionArgs } from "react-router";
+import { refundItemTitle, resolveRefundAmount } from "~/services/invoice-policy";
 import { handleOrderRefundAllowance } from "~/services/invoice-workflow.server";
 import { extractNumericShopifyId } from "~/services/order-mapper";
 import {
@@ -29,29 +30,28 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const orderId = extractNumericShopifyId(String(body.order_id ?? ""));
       const refundId = extractNumericShopifyId(String(body.id ?? ""));
 
-      const transactions = Array.isArray(body.transactions)
-        ? (body.transactions as Array<Record<string, unknown>>)
-        : [];
-      const txRefundTotal = transactions.reduce((sum, tx) => {
-        if (tx.kind === "refund" && tx.status === "success") {
-          return sum + Number(tx.amount ?? 0);
-        }
-        return sum;
-      }, 0);
-
-      const refundLineItems = Array.isArray(body.refund_line_items)
-        ? (body.refund_line_items as Array<Record<string, unknown>>)
-        : [];
-      const lineRefundTotal = refundLineItems.reduce(
-        (sum, item) =>
-          sum + Number(item.subtotal ?? 0) + Number(item.total_tax ?? 0),
-        0,
-      );
-
-      const refundAmount = Math.round(
-        txRefundTotal > 0 ? txRefundTotal : lineRefundTotal,
-      );
-      if (refundAmount <= 0) {
+      const decision = resolveRefundAmount({
+        transactions: Array.isArray(body.transactions)
+          ? (body.transactions as Array<Record<string, unknown>>)
+          : [],
+        refund_line_items: Array.isArray(body.refund_line_items)
+          ? (body.refund_line_items as Array<Record<string, unknown>>)
+          : [],
+        shipping:
+          body.shipping && typeof body.shipping === "object"
+            ? (body.shipping as { amount?: unknown; tax?: unknown })
+            : null,
+        taxes_included:
+          body.taxes_included === false
+            ? false
+            : body.taxes_included === true
+              ? true
+              : null,
+      });
+      if (decision.action === "retry") {
+        return { retryable: true };
+      }
+      if (decision.action !== "amount") {
         return;
       }
 
@@ -65,7 +65,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         admin,
         shopifyOrderId: orderId,
         shopifyRefundId: refundId || undefined,
-        refundAmount,
+        refundAmount: decision.amount,
+        itemName: refundItemTitle(body),
       });
     },
   );

@@ -63,6 +63,7 @@ describe("ezPay crypto & official test vectors", () => {
   });
 
   it("matches BDV PDF Attachment 1/2/3/4 vectors 100%", () => {
+    // Public sample key and IV from the ezPay barcode-verification document, not a live merchant.
     const key = "rsBjnIvMG3VMMWsEynTK3PWiGccHuYiV";
     const iv = "SdsatSdXm1vH7N3T";
     const postDataHex =

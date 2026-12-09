@@ -1,5 +1,7 @@
 import { confirmPendingInvoices } from "./invoice-issue.server";
 import { invoiceConfirmIntervalMs } from "./invoice-outcome";
+import { retryDueInvoiceVoids } from "./invoice-workflow.server";
+import { runDueReconcile } from "./reconcile.server";
 
 /**
  * Re-checks invoices stuck after an uncertain ezPay response.
@@ -19,6 +21,18 @@ export function startInvoiceConfirmScheduler(): void {
     void confirmPendingInvoices().catch((err: unknown) => {
       console.error(
         "[ezpay] pending-invoice check failed",
+        err instanceof Error ? err.name : "error",
+      );
+    });
+    void retryDueInvoiceVoids().catch((err: unknown) => {
+      console.error(
+        "[ezpay] void retry failed",
+        err instanceof Error ? err.name : "error",
+      );
+    });
+    void runDueReconcile().catch((err: unknown) => {
+      console.error(
+        "[ezpay] reconcile failed",
         err instanceof Error ? err.name : "error",
       );
     });
