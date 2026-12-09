@@ -11,10 +11,10 @@ import { confirmInvoiceRecord } from "./invoice-issue.server";
 import {
   allowanceConfirmImmediately,
   needsManualHint,
-  nextTaiwanVoidRetryAt,
   orderIsShipped,
+  planVoidFailure,
   remainAfterAllowanceTouch,
-  voidFailureDisposition,
+  scheduledSearchOutcome,
   VOID_RETRY_LIMIT,
 } from "./invoice-policy";
 import { buildAllowanceInput } from "./order-mapper";
@@ -169,52 +169,50 @@ export async function voidInvoiceRecord(params: {
   });
 
   if (res.status !== "SUCCESS") {
-    const disposition = voidFailureDisposition(res.status);
-    const detail = res.errorDescription ?? res.message;
-    if (disposition === "manual") {
-      return prisma.invoiceRecord.update({
+    const plan = planVoidFailure({
+      code: res.status,
+      detail: res.errorDescription ?? res.message,
+      remainAmt: existing.remainAmt,
+      voidRetryCount: existing.voidRetryCount,
+      lastErrorCode: existing.lastErrorCode,
+    });
+    if (plan.kind === "already_voided") {
+      console.info(
+        "[ezpay] invoice already voided at ezPay",
+        existing.invoiceNumber,
+        "LIB10005",
+      );
+      const voided = await prisma.invoiceRecord.update({
         where: { id: existing.id },
         data: {
-          status: "NEEDS_MANUAL",
-          lastErrorCode: res.status,
-          lastErrorMessage: `${detail} ${needsManualHint(existing.remainAmt)}`,
+          status: "VOIDED",
+          activeSlot: null,
+          voidedAt: existing.voidedAt ?? new Date(),
+          voidReason: existing.voidReason || params.reason || "訂單取消",
+          remainAmt: 0,
+          lastErrorCode: null,
+          lastErrorMessage: plan.lastErrorMessage,
+          warningCode: null,
+          voidRetryAfter: null,
           rawResponseJson: res.rawText,
         },
       });
+      await syncInvoiceToShopifyOrder(params.admin, voided.shopifyOrderId, voided);
+      return voided;
     }
-    if (disposition === "retry_next_day") {
-      const nextCount = existing.voidRetryCount + 1;
-      if (nextCount >= VOID_RETRY_LIMIT) {
-        return prisma.invoiceRecord.update({
-          where: { id: existing.id },
-          data: {
-            status: "NEEDS_MANUAL",
-            voidRetryCount: nextCount,
-            lastErrorCode: res.status,
-            lastErrorMessage: `${detail} 已重試 ${VOID_RETRY_LIMIT} 次仍無法作廢。${needsManualHint(existing.remainAmt)}`,
-            rawResponseJson: res.rawText,
-          },
-        });
-      }
-      return prisma.invoiceRecord.update({
-        where: { id: existing.id },
-        data: {
-          voidRetryCount: nextCount,
-          voidRetryAfter: nextTaiwanVoidRetryAt(new Date()),
-          lastErrorCode: res.status,
-          lastErrorMessage: `${detail} 已排程隔日再作廢。`,
-          rawResponseJson: res.rawText,
-        },
-      });
-    }
-    return prisma.invoiceRecord.update({
+    const updated = await prisma.invoiceRecord.update({
       where: { id: existing.id },
       data: {
-        lastErrorCode: res.status,
-        lastErrorMessage: detail,
+        ...(plan.status ? { status: plan.status } : {}),
+        lastErrorCode: plan.lastErrorCode,
+        lastErrorMessage: plan.lastErrorMessage,
+        ...(plan.warningCode !== undefined ? { warningCode: plan.warningCode } : {}),
+        voidRetryCount: plan.voidRetryCount,
+        voidRetryAfter: plan.voidRetryAfter,
         rawResponseJson: res.rawText,
       },
     });
+    return updated;
   }
 
   const updated = await prisma.invoiceRecord.update({
@@ -540,6 +538,33 @@ export async function syncInvoiceStatus(params: {
   );
 
   if (res.status !== "SUCCESS" || !res.result) {
+    const scheduled = scheduledSearchOutcome({
+      status: existing.status,
+      createStatusTime: existing.createStatusTime,
+      searchStatus: res.status,
+    });
+    if (scheduled === "still_scheduled") {
+      return prisma.invoiceRecord.update({
+        where: { id: existing.id },
+        data: {
+          status: "SCHEDULED",
+          lastErrorCode: null,
+          lastErrorMessage: null,
+        },
+      });
+    }
+    if (scheduled === "overdue") {
+      return prisma.invoiceRecord.update({
+        where: { id: existing.id },
+        data: {
+          status: "SCHEDULED",
+          lastErrorCode: "IMG20004",
+          lastErrorMessage:
+            "預約開立日已過，向 ezPay 查詢仍回 IMG20004（必要資料不齊全）。",
+          rawResponseJson: res.rawText,
+        },
+      });
+    }
     const keepDuplicateCode =
       existing.status === "PENDING_CONFIRMATION" &&
       existing.lastErrorCode === "LIB10003";
@@ -943,14 +968,18 @@ export async function verifyCarrierForShop(params: {
   return client.checkLoveCode(params.value);
 }
 
-/** LIB10009: the invoice is not at the Ministry yet. Try again the next day, up to three times. */
+/** LIB10009 and LIB10014 waits. LIB10014 does not replace LIB10009 or consume a retry. */
 export async function retryDueInvoiceVoids(now: Date = new Date()): Promise<number> {
   const due = await prisma.invoiceRecord.findMany({
     where: {
       status: "ISSUED",
-      lastErrorCode: "LIB10009",
-      voidRetryCount: { gt: 0, lt: VOID_RETRY_LIMIT },
       voidRetryAfter: { lte: now },
+      voidRetryCount: { lt: VOID_RETRY_LIMIT },
+      OR: [
+        { lastErrorCode: "LIB10009" },
+        { lastErrorCode: "LIB10014" },
+        { warningCode: "LIB10014" },
+      ],
     },
     take: 20,
     orderBy: { voidRetryAfter: "asc" },

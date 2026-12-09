@@ -36,6 +36,7 @@ import {
   handleOrderCancelledInvoice,
   handleOrderRefundAllowance,
   retryDueInvoiceVoids,
+  syncInvoiceStatus,
   touchAllowanceRecord,
   voidInvoiceRecord,
 } from "../app/services/invoice-workflow.server";
@@ -566,6 +567,155 @@ describe("fix list flows", () => {
       },
     });
     expect((await listFailedAllowances(SHOP)).length).toBeGreaterThan(0);
+  });
+
+  it("LIB10005 marks the invoice voided, and LIB10014 keeps the original retry", async () => {
+    await saveKeys("sandbox");
+    const already = await prisma.invoiceRecord.create({
+      data: {
+        shop: SHOP,
+        shopifyOrderId: "5912345678901",
+        shopifyOrderName: "#8901",
+        merchantOrderNo: "SH5912345678901",
+        status: "ISSUED",
+        invoiceNumber: "AB20000001",
+        totalAmt: 300,
+        remainAmt: 300,
+        environment: "sandbox",
+        merchantId: MERCHANT_ID,
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse("LIB10005", "該發票已作廢過，請勿重覆作廢")),
+    );
+    const voided = await voidInvoiceRecord({
+      shop: SHOP,
+      invoiceRecordId: already.id,
+      reason: "訂單取消",
+    });
+    expect(voided.status).toBe("VOIDED");
+    expect(voided.lastErrorCode).toBeNull();
+    vi.unstubAllGlobals();
+
+    const waiting = await prisma.invoiceRecord.create({
+      data: {
+        shop: SHOP,
+        shopifyOrderId: "5912345678902",
+        shopifyOrderName: "#8902",
+        merchantOrderNo: "SH5912345678902",
+        status: "ISSUED",
+        invoiceNumber: "AB20000002",
+        totalAmt: 300,
+        remainAmt: 300,
+        environment: "sandbox",
+        merchantId: MERCHANT_ID,
+        lastErrorCode: "LIB10009",
+        voidRetryCount: 1,
+        voidReason: "訂單取消",
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse("LIB10014", "該發票號碼24小時內請勿重複發送")),
+    );
+    const cooled = await voidInvoiceRecord({
+      shop: SHOP,
+      invoiceRecordId: waiting.id,
+      reason: "訂單取消",
+    });
+    expect(cooled.status).toBe("ISSUED");
+    expect(cooled.lastErrorCode).toBe("LIB10009");
+    expect(cooled.warningCode).toBe("LIB10014");
+    expect(cooled.voidRetryCount).toBe(1);
+    expect(cooled.lastErrorMessage).toContain("24 小時內不能再送作廢");
+    expect(cooled.voidRetryAfter!.getTime()).toBeGreaterThan(Date.now() + 24 * 60 * 60 * 1000);
+    await prisma.invoiceRecord.update({
+      where: { id: waiting.id },
+      data: { voidRetryAfter: new Date(Date.now() - 1000) },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse("SUCCESS", "作廢成功", {
+          MerchantID: MERCHANT_ID,
+          InvoiceNumber: waiting.invoiceNumber,
+        }),
+      ),
+    );
+    expect(await retryDueInvoiceVoids()).toBeGreaterThanOrEqual(1);
+    expect(
+      (await prisma.invoiceRecord.findUniqueOrThrow({ where: { id: waiting.id } })).status,
+    ).toBe("VOIDED");
+    vi.unstubAllGlobals();
+
+    const manual = await prisma.invoiceRecord.create({
+      data: {
+        shop: SHOP,
+        shopifyOrderId: "5912345678903",
+        shopifyOrderName: "#8903",
+        merchantOrderNo: "SH5912345678903",
+        status: "ISSUED",
+        invoiceNumber: "AB20000003",
+        totalAmt: 300,
+        remainAmt: 300,
+        environment: "sandbox",
+        merchantId: MERCHANT_ID,
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse("LIB10014", "該發票號碼24小時內請勿重複發送")),
+    );
+    const enqueued = await voidInvoiceRecord({
+      shop: SHOP,
+      invoiceRecordId: manual.id,
+      reason: "訂單取消",
+    });
+    expect(enqueued.lastErrorCode).toBe("LIB10014");
+    expect(enqueued.voidRetryCount).toBe(0);
+    expect(enqueued.lastErrorMessage).toContain("之後自動重試");
+    vi.unstubAllGlobals();
+  });
+
+  it("IMG20004 before the scheduled date stays scheduled and is not an error", async () => {
+    await saveKeys("sandbox");
+    const future = await prisma.invoiceRecord.create({
+      data: {
+        shop: SHOP,
+        shopifyOrderId: "5912345678904",
+        shopifyOrderName: "#8904",
+        merchantOrderNo: "SH5912345678904",
+        status: "SCHEDULED",
+        totalAmt: 300,
+        remainAmt: 300,
+        environment: "sandbox",
+        merchantId: MERCHANT_ID,
+        createStatusTime: "2099-01-01",
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse("IMG20004", "必要資料不齊全")),
+    );
+    const skipped = await syncInvoiceStatus({
+      shop: SHOP,
+      invoiceRecordId: future.id,
+    });
+    expect(skipped.status).toBe("SCHEDULED");
+    expect(skipped.lastErrorCode).toBeNull();
+
+    await prisma.invoiceRecord.update({
+      where: { id: future.id },
+      data: { createStatusTime: "2000-01-01" },
+    });
+    const overdue = await syncInvoiceStatus({
+      shop: SHOP,
+      invoiceRecordId: future.id,
+    });
+    expect(overdue.status).toBe("SCHEDULED");
+    expect(overdue.lastErrorCode).toBe("IMG20004");
+    vi.unstubAllGlobals();
   });
 
   it("F16 and F17 do not call ezPay for USD, and block reissue after an allowance", async () => {

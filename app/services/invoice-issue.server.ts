@@ -35,7 +35,9 @@ import {
   countsAsLiveInvoice,
   invoiceMatchesChannel,
   issueBlockForOrder,
+  planVoidFailure,
   reissueBlockReason,
+  scheduledSearchOutcome,
   shopChannel,
   type IssueBlock,
   type ShopChannel,
@@ -418,7 +420,17 @@ async function attemptVoidIssued(
       invoiceNumber: record.invoiceNumber,
       invalidReason: reason,
     });
-    if (res.status === "SUCCESS" && (res.httpStatus ?? 200) < 500) {
+    if (
+      (res.status === "SUCCESS" && (res.httpStatus ?? 200) < 500) ||
+      res.status === "LIB10005"
+    ) {
+      if (res.status === "LIB10005") {
+        console.info(
+          "[ezpay] invoice already voided at ezPay",
+          record.invoiceNumber,
+          "LIB10005",
+        );
+      }
       const voided = await prisma.invoiceRecord.update({
         where: { id: record.id },
         data: {
@@ -428,20 +440,34 @@ async function attemptVoidIssued(
           voidReason: reason,
           remainAmt: 0,
           lastErrorCode: null,
-          lastErrorMessage: null,
+          lastErrorMessage:
+            res.status === "LIB10005"
+              ? "ezPay 回覆此發票已經作廢（LIB10005），紀錄已標成作廢。"
+              : null,
+          warningCode: null,
+          voidRetryAfter: null,
           rawResponseJson: res.rawText,
         },
       });
       return remember(ctx.admin, voided);
     }
+    const plan = planVoidFailure({
+      code: res.status,
+      detail: res.errorDescription ?? res.message,
+      remainAmt: record.remainAmt,
+      voidRetryCount: record.voidRetryCount,
+      lastErrorCode: record.lastErrorCode,
+    });
     const kept = await prisma.invoiceRecord.update({
       where: { id: record.id },
       data: {
+        ...(plan.status ? { status: plan.status } : {}),
         voidReason: reason,
-        lastErrorCode: res.status,
-        lastErrorMessage: clip(
-          res.errorDescription ?? res.message ?? "作廢失敗",
-        ),
+        lastErrorCode: plan.lastErrorCode,
+        lastErrorMessage: clip(plan.lastErrorMessage ?? res.status),
+        ...(plan.warningCode !== undefined ? { warningCode: plan.warningCode } : {}),
+        voidRetryCount: plan.voidRetryCount,
+        voidRetryAfter: plan.voidRetryAfter,
         rawResponseJson: res.rawText,
       },
     });
@@ -586,6 +612,35 @@ async function dispatchQuery(
       record,
       code,
       `開立結果還不能確定，向 ezPay 查詢也失敗：${message}`,
+    );
+  }
+
+  const scheduledSearch = scheduledSearchOutcome({
+    status:
+      record.status === "SCHEDULED" || requestedIssueStatus(record) === "3"
+        ? "SCHEDULED"
+        : record.status,
+    createStatusTime: record.createStatusTime,
+    searchStatus: search.status,
+  });
+  if (scheduledSearch === "still_scheduled") {
+    const waiting = await prisma.invoiceRecord.update({
+      where: { id: record.id },
+      data: {
+        status: "SCHEDULED",
+        lastErrorCode: null,
+        lastErrorMessage: null,
+      },
+    });
+    return remember(ctx.admin, waiting);
+  }
+  if (scheduledSearch === "overdue") {
+    return markDefinitiveFailure(
+      ctx,
+      record,
+      "IMG20004",
+      "預約開立日已過，向 ezPay 查詢仍回 IMG20004（必要資料不齊全）。",
+      search.rawText,
     );
   }
 

@@ -45,12 +45,154 @@ export function isSystemicIssueError(code: string | null | undefined): boolean {
   return SYSTEMIC_ERROR_CODE_SET.has(code ?? "");
 }
 
+/** Wait at least 24h after a void attempt, plus one hour so a retry is not early. */
+export const VOID_RETRY_DELAY_MS = 25 * 60 * 60 * 1000;
+
+export type VoidFailureKind = "already_voided" | "cooldown" | "retry_later" | "manual" | "keep";
+
 export function voidFailureDisposition(
   code: string | null | undefined,
-): "manual" | "retry_next_day" | "keep" {
-  if (code === "LIB10009") return "retry_next_day";
+): VoidFailureKind {
+  if (code === "LIB10005") return "already_voided";
+  if (code === "LIB10014") return "cooldown";
+  if (code === "LIB10009") return "retry_later";
   if (VOID_NEEDS_MANUAL_SET.has(code ?? "")) return "manual";
   return "keep";
+}
+
+export function nextVoidRetryAt(now: Date = new Date()): Date {
+  return new Date(now.getTime() + VOID_RETRY_DELAY_MS);
+}
+
+export function formatTaiwanDateTime(date: Date): string {
+  const shifted = new Date(date.getTime() + TAIWAN_OFFSET_MS);
+  const year = shifted.getUTCFullYear();
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(shifted.getUTCDate()).padStart(2, "0");
+  const hour = String(shifted.getUTCHours()).padStart(2, "0");
+  const minute = String(shifted.getUTCMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day} ${hour}:${minute}`;
+}
+
+export function voidCooldownMessage(retryAt: Date): string {
+  return `同一張發票 24 小時內不能再送作廢，系統會在 ${formatTaiwanDateTime(retryAt)} 之後自動重試`;
+}
+
+export interface VoidFailurePlan {
+  kind: VoidFailureKind;
+  /** Null means leave the current status. Retry rows stay ISSUED so the scheduler can find them. */
+  status: "VOIDED" | "NEEDS_MANUAL" | "ISSUED" | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  /** Undefined means leave warningCode unchanged. */
+  warningCode: string | null | undefined;
+  voidRetryCount: number;
+  voidRetryAfter: Date | null;
+}
+
+/**
+ * LIB10005 is already voided at ezPay. LIB10014 means "try again after 24h":
+ * it does not consume a retry and does not replace the code that queued the row
+ * (LIB10009 stays LIB10009). LIB10009 itself waits 25 hours and does count.
+ */
+export function planVoidFailure(input: {
+  code: string;
+  detail?: string | null;
+  remainAmt: number;
+  voidRetryCount: number;
+  lastErrorCode: string | null;
+  now?: Date;
+}): VoidFailurePlan {
+  const now = input.now ?? new Date();
+  const detail = (input.detail ?? "").trim();
+  const kind = voidFailureDisposition(input.code);
+  if (kind === "already_voided") {
+    return {
+      kind,
+      status: "VOIDED",
+      lastErrorCode: null,
+      lastErrorMessage: "ezPay 回覆此發票已經作廢（LIB10005），紀錄已標成作廢。",
+      warningCode: null,
+      voidRetryCount: input.voidRetryCount,
+      voidRetryAfter: null,
+    };
+  }
+  if (kind === "cooldown") {
+    const retryAt = nextVoidRetryAt(now);
+    const queuedCode = input.lastErrorCode === "LIB10009" ? "LIB10009" : "LIB10014";
+    return {
+      kind,
+      status: "ISSUED",
+      lastErrorCode: queuedCode,
+      lastErrorMessage: voidCooldownMessage(retryAt),
+      warningCode: "LIB10014",
+      voidRetryCount: input.voidRetryCount,
+      voidRetryAfter: retryAt,
+    };
+  }
+  if (kind === "retry_later") {
+    const nextCount = input.voidRetryCount + 1;
+    const retryAt = nextVoidRetryAt(now);
+    if (nextCount >= VOID_RETRY_LIMIT) {
+      return {
+        kind,
+        status: "NEEDS_MANUAL",
+        lastErrorCode: input.code,
+        lastErrorMessage: `${detail} 已重試 ${VOID_RETRY_LIMIT} 次仍無法作廢。${needsManualHint(input.remainAmt)}`,
+        warningCode: undefined,
+        voidRetryCount: nextCount,
+        voidRetryAfter: null,
+      };
+    }
+    return {
+      kind,
+      status: "ISSUED",
+      lastErrorCode: "LIB10009",
+      lastErrorMessage: `${detail} 已排程於 ${formatTaiwanDateTime(retryAt)} 之後再作廢。`,
+      warningCode: undefined,
+      voidRetryCount: nextCount,
+      voidRetryAfter: retryAt,
+    };
+  }
+  if (kind === "manual") {
+    return {
+      kind,
+      status: "NEEDS_MANUAL",
+      lastErrorCode: input.code,
+      lastErrorMessage: `${detail} ${needsManualHint(input.remainAmt)}`.trim(),
+      warningCode: undefined,
+      voidRetryCount: input.voidRetryCount,
+      voidRetryAfter: null,
+    };
+  }
+  return {
+    kind,
+    status: null,
+    lastErrorCode: input.code,
+    lastErrorMessage: detail || input.code,
+    warningCode: undefined,
+    voidRetryCount: input.voidRetryCount,
+    voidRetryAfter: null,
+  };
+}
+
+/**
+ * invoice_search of a Status=3 invoice returns IMG20004 until ezPay issues it.
+ * That is expected before the scheduled date. After that date it is a problem.
+ */
+export function scheduledSearchOutcome(input: {
+  status: string;
+  createStatusTime?: string | null;
+  searchStatus: string;
+  now?: Date;
+}): "still_scheduled" | "overdue" | "other" {
+  if (input.searchStatus !== "IMG20004" || input.status !== "SCHEDULED") {
+    return "other";
+  }
+  const scheduled = (input.createStatusTime ?? "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduled)) return "still_scheduled";
+  const today = taiwanYyyyMmDd(input.now ?? new Date());
+  return scheduled < today ? "overdue" : "still_scheduled";
 }
 
 export function shopChannel(settings: {
@@ -203,11 +345,9 @@ export function scheduleCrossesFilingPeriod(now: Date, days: number): boolean {
   return issueDate > filingPeriodEndYyyyMmDd(today);
 }
 
+/** @deprecated Use nextVoidRetryAt. Kept so older imports still compile. */
 export function nextTaiwanVoidRetryAt(now: Date): Date {
-  const shifted = new Date(now.getTime() + TAIWAN_OFFSET_MS);
-  shifted.setUTCDate(shifted.getUTCDate() + 1);
-  shifted.setUTCHours(0, 10, 0, 0);
-  return new Date(shifted.getTime() - TAIWAN_OFFSET_MS);
+  return nextVoidRetryAt(now);
 }
 
 export function automationWarning(settings: {
@@ -354,6 +494,8 @@ export interface ReconcileInvoiceInput {
   totalAmt: number;
   createdAt: Date;
   invoiceNumber?: string | null;
+  createStatusTime?: string | null;
+  lastErrorCode?: string | null;
 }
 
 export interface ReconcileFinding {
@@ -411,6 +553,22 @@ export function reconcilePaidOrders(
         });
       }
       continue;
+    }
+    if (live?.status === "SCHEDULED" && live.lastErrorCode === "IMG20004") {
+      const search = scheduledSearchOutcome({
+        status: "SCHEDULED",
+        createStatusTime: live.createStatusTime,
+        searchStatus: "IMG20004",
+        now,
+      });
+      if (search === "overdue") {
+        findings.push({
+          shopifyOrderId: order.id,
+          orderName: order.name,
+          kind: "stale",
+          detail: "預約開立日已過，查詢仍回 IMG20004（必要資料不齊全）。",
+        });
+      }
     }
     if (live && live.totalAmt !== Math.round(order.currentTotalPrice)) {
       findings.push({

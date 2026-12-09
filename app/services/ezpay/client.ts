@@ -284,9 +284,8 @@ export class EzPayClient {
   async issueInvoice(
     input: IssueInvoiceInput,
   ): Promise<EzPayApiResponse<IssueInvoiceResult>> {
-    // Encode CarrierNum once. Do not encode it again before this call.
-    // Whether `/` and `+` (for example `/ABC+123`) survive the platform parser
-    // is still pending a C-area check. Leave this single encoding as it is until then.
+    // rawUrlEncode here, then httpBuildQuery encodes again (`/ABC+123` → `%252FABC%252B123`).
+    // The ezPay test site accepted that PostData and search returned `/ABC+123`. Keep it.
     const encodedCarrierNum =
       input.carrierNum && input.carrierNum.trim().length > 0
         ? rawUrlEncode(input.carrierNum.trim())

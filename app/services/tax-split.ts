@@ -2,8 +2,9 @@
  * Invoice tax split.
  *
  * Strategy A (current, used for real payloads): untaxed = round(total / (1 + rate)),
- * tax = total − untaxed. This is what ezPay is called with until a C-area check
- * decides whether the half-dollar boundary must use strategy B.
+ * tax = total − untaxed. Issued invoices keep strategy A.
+ * The ezPay test site accepts either strategy when Amt + TaxAmt = TotalAmt.
+ * Choosing A or B is an accounting decision, not a platform check.
  *
  * Strategy B: tax = round(preliminaryUntaxed × rate), untaxed = total − tax,
  * so Amt + TaxAmt still equals TotalAmt. On amounts whose total/1.05 lands on

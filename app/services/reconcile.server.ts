@@ -62,6 +62,8 @@ export async function reconcileShop(
       totalAmt: row.totalAmt,
       createdAt: row.createdAt,
       invoiceNumber: row.invoiceNumber,
+      createStatusTime: row.createStatusTime,
+      lastErrorCode: row.lastErrorCode,
     })),
     now,
   );

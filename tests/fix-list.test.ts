@@ -13,10 +13,14 @@ import {
   redactInvoiceFields,
   refundItemTitle,
   reissueBlockReason,
+  nextVoidRetryAt,
+  planVoidFailure,
   remainAfterAllowanceTouch,
   resolveRefundAmount,
+  scheduledSearchOutcome,
   scheduleCrossesFilingPeriod,
   trustedClientIp,
+  VOID_RETRY_DELAY_MS,
 } from "../app/services/invoice-policy";
 import { getClientIp } from "../app/services/rate-limit.server";
 import {
@@ -29,6 +33,7 @@ import {
   type ShopInvoiceMappingSettings,
 } from "../app/services/order-mapper";
 import { assertTaxSettings } from "../app/services/settings-rules";
+import { getEzPayErrorDescription } from "../app/services/ezpay/types";
 import { splitTax } from "../app/services/tax-split";
 import {
   fetchShopifyOrderById,
@@ -452,6 +457,96 @@ describe("F19 redact", () => {
     const next = redactInvoiceFields(record, "buyer@example.com", "current");
     expect(next?.buyerName).toBe("王小明");
     expect(next?.buyerEmail).toBe("");
+  });
+});
+
+describe("live void and scheduled search", () => {
+  it("maps LIB10005 and LIB10014 to the messages seen on the test site", () => {
+    expect(getEzPayErrorDescription("LIB10005")).toContain("請勿重覆作廢");
+    expect(getEzPayErrorDescription("LIB10014")).toContain("24 小時");
+    expect(getEzPayErrorDescription("IMG20004")).toContain("必要資料不齊全");
+  });
+
+  it("treats LIB10005 as already voided", () => {
+    const plan = planVoidFailure({
+      code: "LIB10005",
+      detail: "該發票已作廢過，請勿重覆作廢",
+      remainAmt: 300,
+      voidRetryCount: 0,
+      lastErrorCode: null,
+    });
+    expect(plan.kind).toBe("already_voided");
+    expect(plan.status).toBe("VOIDED");
+    expect(plan.lastErrorCode).toBeNull();
+  });
+
+  it("keeps LIB10009 when LIB10014 arrives and waits 25 hours without using a retry", () => {
+    const now = new Date("2026-12-09T01:00:00.000Z");
+    const plan = planVoidFailure({
+      code: "LIB10014",
+      detail: "該發票號碼24小時內請勿重複發送",
+      remainAmt: 300,
+      voidRetryCount: 1,
+      lastErrorCode: "LIB10009",
+      now,
+    });
+    expect(plan.voidRetryCount).toBe(1);
+    expect(plan.lastErrorCode).toBe("LIB10009");
+    expect(plan.warningCode).toBe("LIB10014");
+    expect(plan.status).toBe("ISSUED");
+    expect(plan.voidRetryAfter?.getTime()).toBe(now.getTime() + VOID_RETRY_DELAY_MS);
+    expect(plan.lastErrorMessage).toContain("24 小時內不能再送作廢");
+    expect(nextVoidRetryAt(now).getTime() - now.getTime()).toBe(25 * 60 * 60 * 1000);
+  });
+
+  it("does not alert on IMG20004 before the scheduled date, and does after", () => {
+    const now = new Date("2026-12-09T04:00:00.000Z");
+    expect(
+      scheduledSearchOutcome({
+        status: "SCHEDULED",
+        createStatusTime: "2026-12-20",
+        searchStatus: "IMG20004",
+        now,
+      }),
+    ).toBe("still_scheduled");
+    expect(
+      scheduledSearchOutcome({
+        status: "SCHEDULED",
+        createStatusTime: "2026-12-08",
+        searchStatus: "IMG20004",
+        now,
+      }),
+    ).toBe("overdue");
+    const future = reconcilePaidOrders(
+      [{ id: "9", name: "#9", currentTotalPrice: 300, financialStatus: "paid" }],
+      [
+        {
+          shopifyOrderId: "9",
+          status: "SCHEDULED",
+          totalAmt: 300,
+          createdAt: now,
+          createStatusTime: "2026-12-20",
+          lastErrorCode: "IMG20004",
+        },
+      ],
+      now,
+    );
+    expect(future).toEqual([]);
+    const past = reconcilePaidOrders(
+      [{ id: "9", name: "#9", currentTotalPrice: 300, financialStatus: "paid" }],
+      [
+        {
+          shopifyOrderId: "9",
+          status: "SCHEDULED",
+          totalAmt: 300,
+          createdAt: now,
+          createStatusTime: "2026-12-01",
+          lastErrorCode: "IMG20004",
+        },
+      ],
+      now,
+    );
+    expect(past.map((row) => row.kind)).toEqual(["stale"]);
   });
 });
 
