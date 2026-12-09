@@ -1,5 +1,5 @@
 import type { ActionFunctionArgs } from "react-router";
-import { issueInvoiceForOrder } from "~/services/invoice-workflow.server";
+import { issueFromShopifyWebhook } from "~/services/invoice-workflow.server";
 import { normalizeRestOrderWebhook } from "~/services/order-mapper";
 import {
   getDecryptedEzPayConfig,
@@ -37,10 +37,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         return { retryable: true };
       }
 
-      const record = await issueInvoiceForOrder({ shop, admin, order });
-      if (record.lastErrorCode === "NETWORK_AMBIGUOUS_ERROR") {
-        return { retryable: true };
-      }
+      return issueFromShopifyWebhook({ shop, admin, order });
     },
   );
 

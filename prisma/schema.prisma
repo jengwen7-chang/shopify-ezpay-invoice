@@ -71,8 +71,13 @@ model InvoiceRecord {
   taxAmt           Int               @default(0)
   totalAmt         Int               @default(0)
   remainAmt        Int               @default(0)
-  invoiceNumber    String?
-  invoiceTransNo   String?
+  invoiceNumber    String?           @unique
+  invoiceTransNo   String?           @unique
+  /// `${shop}:${shopifyOrderId}` while this row is the order's current invoice
+  /// (issued, in flight, pending confirmation, or a definitive failure).
+  /// Null after a confirmed void/cancel so a manual reissue can take the slot.
+  /// Legacy extra rows from suffixed retries stay null and are not rewritten.
+  activeSlot       String?           @unique
   randomNum        String?
   barCode          String?
   qrcodeL          String?
@@ -92,6 +97,19 @@ model InvoiceRecord {
 
   @@index([shop, shopifyOrderId])
   @@index([shop, status])
+  @@index([status, updatedAt])
+}
+
+/// One in-flight issuer per Shopify order. Expired rows are deleted on the next attempt.
+model InvoiceIssueLock {
+  id             String   @id @default(cuid())
+  shop           String
+  shopifyOrderId String
+  owner          String
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+
+  @@unique([shop, shopifyOrderId])
 }
 
 model AllowanceRecord {

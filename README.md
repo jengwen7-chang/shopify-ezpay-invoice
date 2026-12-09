@@ -248,6 +248,29 @@ fly deploy
 - 取消訂單會作廢「已開立」的發票。退款會開折讓，不會作廢。若取消和全額退款幾乎同時發生，而退款 webhook 先被處理，會先開出全額折讓；作廢只處理已開立、部分折讓、待觸發和預約，不會再去作廢那張已全額折讓的發票。
 - 通知信補發要另外向 ezPay 申請開通通知 API。
 
+## ezPay 沒有明確回成功時，怎麼避免開成兩張
+
+一張 Shopify 訂單對應一個固定的商店訂單編號（例如 `SH` 加上訂單數字編號）。連線逾時、網路中斷、ezPay 回 5xx、回應不是 JSON、簽章對不上，或平台回 `KEY10014`（逾時）、`NOR10001`（網路異常）、`INV10021`（異常終止）時，**不會**把編號改成 `SH…_2`、`SH…_3` 再送一次。那些後綴是舊版重試留下的；已經寫進資料庫的不會被改掉，之後重試仍用原來的編號。
+
+處理順序：
+
+1. 把這筆標成「待向 ezPay 確認」。
+2. 立刻用**同一個**商店訂單編號加上當時的金額，呼叫查詢發票。
+3. 查到了：記下 ezPay 自己的發票號碼與交易序號，狀態改成已開立或已作廢，停止。
+4. 平台明確回查無資料（`INV20006`）：用**同一個**編號再送一次開立。
+5. 查詢也失敗：這次什麼都不重送，紀錄維持待確認。
+6. 若 ezPay 回商店訂單編號重複（`LIB10003`），同樣先查詢。查到就採用那張發票；查不到也不換新編號。
+
+背景檢查跟網站是同一個 Node 行程。`npm start`、Docker、Fly.io、Render 會每 5 分鐘看一次還沒確認的紀錄（含開立中斷、以及舊資料裡「失敗但沒有回應內容」的那些）。同一筆商店訂單編號，距離上次寫入未滿 5 分鐘時，這次不會再向 ezPay 查詢或重送。間隔可用 `INVOICE_CONFIRM_INTERVAL_MS` 調長（5 分鐘到 1 小時；比 5 分鐘短的值會被忽略）。多開幾個行程也只會有一個取得該訂單的鎖。若主機不會一直開著，可另外設定 `CRON_SECRET`，用排程對 `GET` 或 `POST /internal/confirm-pending-invoices` 帶 `Authorization: Bearer <CRON_SECRET>`。沒設密鑰時這個網址回 404。外部排程即使打得比較勤，同一筆仍要滿 5 分鐘才會再查。
+
+待確認超過 1 小時，嵌入式後台首頁會出現提醒，列表上也有「待向 ezPay 確認」與「已超過 1 小時尚未確認」。這裡不寄信。
+
+商家按鈕分兩種。「向 ezPay 確認後重試」用原編號，先查再決定要不要重送，給開立失敗或待確認用。「作廢後重開」只給**已經作廢或已取消**的發票，才會換新編號（`R2`、`R3`，不是 `_2`）。
+
+ezPay 文件（EZP_INVI 1.2.2）寫完全相同的 PostData 重送會回原本的結果。這個程式每次都會換新的 TimeStamp，所以不能假設平台還是把它當成同一包資料。正確性靠「固定編號 + 先查詢」，不靠重送得到同一張發票。上線前請在 ezPay 測試區（`cinv.ezpay.com.tw`）用同一商店訂單編號、不同 TimeStamp 各送一次，確認第二次是回原發票還是 `LIB10003`。
+
+向 ezPay 的 HTTP 請求預設 20 秒逾時（`EZPAY_REQUEST_TIMEOUT_MS`）。逾時之後走上面的查詢，而不是一直掛著。
+
 ## 疑難排解
 
 - **開發時改了 tunnel，webhook 沒有進來。** `shopify app dev` 的快速 tunnel 沒有固定網址。舊網址會回 530，Shopify 仍把 webhook 送到舊位址，直到 CLI 用新網址重建 dev session。重新執行 `shopify app dev`，確認畫面上的 App URL 就是現在打得通的那個。這些訂閱掛在 dev session，不會出現在商店 Admin API 的 `webhookSubscriptions` 清單。
@@ -269,6 +292,8 @@ npm run build
 ## English
 
 Self-hosted Shopify app that issues Taiwan ezPay e-invoices. Each installed shop saves its own merchant id and keys in the embedded settings page. Those keys are encrypted at rest. Environment keys are not used unless `EZPAY_SINGLE_STORE_MODE=true`.
+
+One Shopify order keeps one ezPay merchant order number. If ezPay’s reply is missing or untrustworthy, the app marks the invoice “pending confirmation”, looks it up with that same number, and only sends the issue call again when ezPay says the invoice is not there (`INV20006`). A new number is reserved for a merchant clicking reissue after a confirmed void or cancel. The check runs in the same Node process as the website every five minutes, and the same merchant order number is not queried or issued again by that job until five minutes after it was last updated. It can also be triggered with `CRON_SECRET`. The Traditional Chinese section 「ezPay 沒有明確回成功時，怎麼避免開成兩張」 is the full description. Whether ezPay treats a repeated post with a new timestamp as the original post still has to be checked on the ezPay test site; the app does not depend on that.
 
 You create your own Shopify app (`shopify app config link`), host this process, and use the ezPay test host `cinv.ezpay.com.tw` until you choose production in settings. See the Traditional Chinese sections for protected customer data, scopes, the cart block versus the checkout extension, Docker / Fly.io / Render, and the invoice rules learned in testing. Do not commit secrets. Report vulnerabilities privately (`SECURITY.md`). Agent instructions are in [AGENTS.md](AGENTS.md).
 

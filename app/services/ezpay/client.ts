@@ -35,8 +35,14 @@ import {
   validateLoveCodeFormat,
   validateMobileBarcodeFormat,
 } from "./validators";
+import { DEFAULT_EZPAY_TIMEOUT_MS } from "../invoice-outcome";
 
 export type FetchLike = typeof fetch;
+
+export interface EzPayClientOptions {
+  /** Positive milliseconds. Tests may use a short value. The env default is at least 1s. */
+  timeoutMs?: number;
+}
 
 const EZPAY_HOSTS = {
   sandbox: "https://cinv.ezpay.com.tw",
@@ -148,8 +154,13 @@ export class EzPayClient {
   private readonly config: EzPayConfig;
   private readonly fetchImpl: FetchLike;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
 
-  constructor(config: EzPayConfig, fetchImpl: FetchLike = fetch) {
+  constructor(
+    config: EzPayConfig,
+    fetchImpl: FetchLike = fetch,
+    options: EzPayClientOptions = {},
+  ) {
     if (!config.merchantId?.trim()) {
       throw new Error("ezPay MerchantID is required");
     }
@@ -162,6 +173,35 @@ export class EzPayClient {
     };
     this.fetchImpl = fetchImpl;
     this.baseUrl = EZPAY_HOSTS[config.environment];
+    this.timeoutMs = resolveTimeoutMs(options.timeoutMs);
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const parent = init.signal;
+    const onParentAbort = () => controller.abort();
+    if (parent) {
+      if (parent.aborted) {
+        controller.abort();
+      } else {
+        parent.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    try {
+      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+    } catch (err) {
+      if (isAbortError(err)) {
+        throw new Error(`ezPay API timeout after ${this.timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+    }
   }
 
   private nowTimestamp(): string {
@@ -184,7 +224,7 @@ export class EzPayClient {
       PostData_: encrypted,
     });
 
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
@@ -216,6 +256,7 @@ export class EzPayClient {
       message,
       rawStatus: status,
       rawText,
+      httpStatus: response.status,
       result,
       errorDescription:
         status === "SUCCESS"
@@ -505,7 +546,7 @@ export class EzPayClient {
       CheckValue: checkValue,
     });
 
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
@@ -542,6 +583,7 @@ export class EzPayClient {
         message,
         rawStatus: status,
         rawText,
+        httpStatus: response.status,
         result: null,
         errorDescription: getEzPayErrorDescription(status, message),
       };
@@ -553,6 +595,7 @@ export class EzPayClient {
         message,
         rawStatus: status,
         rawText,
+        httpStatus: response.status,
         result: null,
         checkCodeValid: false,
         errorDescription:
@@ -572,6 +615,7 @@ export class EzPayClient {
         message,
         rawStatus: status,
         rawText,
+        httpStatus: response.status,
         result: null,
         checkCodeValid: false,
         errorDescription:
@@ -591,6 +635,7 @@ export class EzPayClient {
       message,
       rawStatus: status,
       rawText,
+      httpStatus: response.status,
       result: mapRecord(record),
       checkCodeValid,
     };
@@ -644,4 +689,23 @@ export class EzPayClient {
       },
     );
   }
+}
+
+function resolveTimeoutMs(explicit: number | undefined): number {
+  if (explicit !== undefined && Number.isFinite(explicit) && explicit > 0) {
+    return explicit;
+  }
+  const fromEnv = Number(process.env.EZPAY_REQUEST_TIMEOUT_MS);
+  if (Number.isFinite(fromEnv) && fromEnv >= 1000 && fromEnv <= 120_000) {
+    return fromEnv;
+  }
+  return DEFAULT_EZPAY_TIMEOUT_MS;
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const name = "name" in err ? String((err as { name: unknown }).name) : "";
+  return name === "AbortError" || name === "TimeoutError";
 }

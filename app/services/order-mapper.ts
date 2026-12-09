@@ -104,15 +104,30 @@ export function extractNumericShopifyId(idOrGid: string | number): string {
 }
 
 /**
- * Generate a deterministic ezPay MerchantOrderNo (<= 20 chars, `[A-Za-z0-9_]`).
+ * The one ezPay MerchantOrderNo for a Shopify order (<= 20 chars, `[A-Za-z0-9_]`).
+ * Retries reuse this value. Do not append `_2` / `_3`.
  */
-export function buildMerchantOrderNo(
-  shopifyOrderId: string | number,
-  attempt = 1,
-): string {
+export function buildMerchantOrderNo(shopifyOrderId: string | number): string {
   const numeric = extractNumericShopifyId(shopifyOrderId);
-  const suffix = attempt > 1 ? `_${attempt}` : "";
-  const maxDigits = 20 - 2 - suffix.length; // "SH" + digits + optional "_N"
+  const tail = numeric.slice(-18);
+  return sanitizeMerchantOrderNo(`SH${tail}`);
+}
+
+/**
+ * A new MerchantOrderNo after the merchant explicitly reissues a confirmed
+ * void or cancel. Generation 1 is the original number. Later generations use
+ * `R2`, `R3`, … and never the automatic-retry suffixes `_2` / `_3`.
+ */
+export function buildReissueMerchantOrderNo(
+  shopifyOrderId: string | number,
+  generation: number,
+): string {
+  if (!Number.isInteger(generation) || generation <= 1) {
+    return buildMerchantOrderNo(shopifyOrderId);
+  }
+  const suffix = `R${generation}`;
+  const numeric = extractNumericShopifyId(shopifyOrderId);
+  const maxDigits = Math.max(1, 20 - 2 - suffix.length);
   const tail = numeric.slice(-maxDigits);
   return sanitizeMerchantOrderNo(`SH${tail}${suffix}`);
 }

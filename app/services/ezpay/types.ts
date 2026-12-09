@@ -13,6 +13,8 @@ export interface EzPayApiResponse<TResult = Record<string, unknown>> {
   rawStatus: string;
   rawText: string;
   result: TResult | null;
+  /** HTTP status of the ezPay response, when this result came from HTTP. */
+  httpStatus?: number;
   checkCodeValid?: boolean;
   errorDescription?: string;
 }

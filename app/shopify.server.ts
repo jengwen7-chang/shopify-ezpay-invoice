@@ -6,6 +6,11 @@ import {
 } from "@shopify/shopify-app-react-router/server";
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
 import prisma from "./db.server";
+import { startInvoiceConfirmScheduler } from "./services/invoice-confirm-scheduler.server";
+
+if (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test") {
+  startInvoiceConfirmScheduler();
+}
 
 const shopify = shopifyApp({
   apiKey: process.env.SHOPIFY_API_KEY || "",

@@ -208,6 +208,7 @@ const ALL_EZPAY_TAGS = [
   "ezpay-cancelled",
   "ezpay-allowance",
   "ezpay-failed",
+  "ezpay-confirming",
 ];
 
 function tagForStatus(status: string): string {
@@ -228,6 +229,9 @@ function tagForStatus(status: string): string {
     case "FAILED":
     case "CANCEL_PENDING_MANUAL":
       return "ezpay-failed";
+    case "PENDING":
+    case "PENDING_CONFIRMATION":
+      return "ezpay-confirming";
     default:
       return "ezpay-issued";
   }

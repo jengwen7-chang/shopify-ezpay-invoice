@@ -18,5 +18,6 @@ ENV NODE_ENV=production
 ENV PORT=3000
 EXPOSE 3000
 
-# Creates tables on the configured database, then serves the built app.
-CMD ["sh", "-c", "npx prisma db push && npm run start"]
+# Repair legacy invoice rows, sync tables, then serve. The Node process
+# also starts the pending-invoice confirmation timer (see README).
+CMD ["sh", "-c", "node --disable-warning=ExperimentalWarning scripts/prepare-invoice-db.mjs && npx prisma db push && npm run start"]

@@ -4,6 +4,7 @@ import {
   addDaysTaiwanYyyyMmDd,
   buildAllowanceInput,
   buildMerchantOrderNo,
+  buildReissueMerchantOrderNo,
   lineItemQuantity,
   mapShopifyOrderToEzPayIssue,
   normalizeRestOrderWebhook,
@@ -151,6 +152,20 @@ describe("order-mapper", () => {
     expect(mapped.loveCode).toBe("168001");
     expect(mapped.carrierType).toBe("");
     expect(mapped.printFlag).toBe("N");
+  });
+
+  it("keeps one MerchantOrderNo per order and uses R-generation only for an explicit reissue", () => {
+    expect(buildMerchantOrderNo(5912345678904)).toBe("SH5912345678904");
+    expect(buildMerchantOrderNo("gid://shopify/Order/5912345678904")).toBe(
+      "SH5912345678904",
+    );
+    expect(buildReissueMerchantOrderNo(5912345678904, 1)).toBe(
+      "SH5912345678904",
+    );
+    expect(buildReissueMerchantOrderNo(5912345678904, 2)).toBe(
+      "SH5912345678904R2",
+    );
+    expect(buildReissueMerchantOrderNo(5912345678904, 2)).not.toContain("_");
   });
 
   it("supports wait_trigger and scheduled modes", () => {
