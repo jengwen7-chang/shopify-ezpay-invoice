@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  CONFIRM_RECHECK_INTERVAL_MS,
   PENDING_CONFIRMATION_ALERT_AFTER_MS,
+  invoiceConfirmIntervalMs,
   invoiceIssueNeedsWebhookRetry,
   isAmbiguousEzPayOutcome,
   isAmbiguousFailureRecord,
@@ -11,6 +13,14 @@ import {
 } from "../app/services/invoice-outcome";
 
 describe("ezPay ambiguous outcome rules", () => {
+  it("rechecks a pending confirmation on a fixed five-minute interval", () => {
+    expect(CONFIRM_RECHECK_INTERVAL_MS).toBe(5 * 60 * 1000);
+    expect(invoiceConfirmIntervalMs(undefined)).toBe(CONFIRM_RECHECK_INTERVAL_MS);
+    expect(invoiceConfirmIntervalMs("60000")).toBe(CONFIRM_RECHECK_INTERVAL_MS);
+    expect(invoiceConfirmIntervalMs("120000")).toBe(CONFIRM_RECHECK_INTERVAL_MS);
+    expect(invoiceConfirmIntervalMs("600000")).toBe(600_000);
+  });
+
   it("treats timeout, transport, signature, and abnormal-termination codes as query-first", () => {
     for (const status of [
       "KEY10014",

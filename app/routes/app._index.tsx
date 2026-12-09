@@ -425,7 +425,7 @@ export default function InvoicesDashboard() {
             <p>
               {data.confirmationAlertCount}{" "}
               筆訂單先前開立時連線異常，還不能確定 ezPay 有沒有開出發票。請不要改單號重開。可按該列的「向
-              ezPay 確認後重試」，或等系統每隔幾分鐘用原來的商店訂單編號自動查詢。
+              ezPay 確認後重試」，或等系統每 5 分鐘用原來的商店訂單編號自動查詢。同一筆未滿 5 分鐘不會再送。
             </p>
           </Banner>
         )}

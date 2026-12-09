@@ -19,7 +19,7 @@ import {
   isAmbiguousEzPayOutcome,
   isDefinitiveInvoiceNotFound,
   isDuplicateMerchantOrderOutcome,
-  STALE_PENDING_AFTER_MS,
+  CONFIRM_RECHECK_INTERVAL_MS,
   isAmbiguousFailureRecord,
   isFreshPendingRecord,
   isLocalPreflightError,
@@ -1124,12 +1124,13 @@ export async function confirmPendingInvoices(options?: {
 }): Promise<ConfirmPendingSummary> {
   await repairLegacyInvoiceSlots();
   const now = options?.now ?? new Date();
-  const staleBefore = new Date(now.getTime() - STALE_PENDING_AFTER_MS);
+  const recheckBefore = new Date(now.getTime() - CONFIRM_RECHECK_INTERVAL_MS);
   const records = await prisma.invoiceRecord.findMany({
     where: {
+      updatedAt: { lt: recheckBefore },
       OR: [
         { status: PENDING_CONFIRMATION_STATUS },
-        { status: "PENDING", updatedAt: { lt: staleBefore } },
+        { status: "PENDING" },
         {
           status: "FAILED",
           lastErrorCode: {
@@ -1180,7 +1181,7 @@ export async function confirmPendingInvoices(options?: {
           ) {
             return "resolved" as const;
           }
-          if (fresh.status === "PENDING" && fresh.updatedAt >= staleBefore) {
+          if (fresh.updatedAt >= recheckBefore) {
             return "pending" as const;
           }
           const client = await resolveClient(fresh.shop);
@@ -1309,19 +1310,19 @@ export async function repairLegacyInvoiceSlots(): Promise<void> {
       LIVE.has(row.status) &&
       (row.lastErrorCode == null ||
         row.lastErrorCode === "LEGACY_DUPLICATE_ACTIVE");
-    await prisma.invoiceRecord.update({
-      where: { id: row.id },
-      data: {
-        activeSlot: null,
-        ...(flagDuplicate
-          ? {
-              lastErrorCode: "LEGACY_DUPLICATE_ACTIVE",
-              lastErrorMessage:
-                "同一張訂單有一筆以上有效發票（舊版重試產生的 _2／_3）。系統保留較新的一筆，這一筆請到 ezPay 後台核對，不會自動再開發票。",
-            }
-          : {}),
-      },
-    });
+    if (flagDuplicate) {
+      await prisma.$executeRaw`
+        UPDATE "InvoiceRecord"
+        SET "activeSlot" = NULL,
+            "lastErrorCode" = 'LEGACY_DUPLICATE_ACTIVE',
+            "lastErrorMessage" = ${"同一張訂單有一筆以上有效發票（舊版重試產生的 _2／_3）。系統保留較新的一筆，這一筆請到 ezPay 後台核對，不會自動再開發票。"}
+        WHERE "id" = ${row.id}
+      `;
+    } else {
+      await prisma.$executeRaw`
+        UPDATE "InvoiceRecord" SET "activeSlot" = NULL WHERE "id" = ${row.id}
+      `;
+    }
   }
   for (const row of rows) {
     const key = activeSlotFor(row.shop, row.shopifyOrderId);
@@ -1329,10 +1330,9 @@ export async function repairLegacyInvoiceSlots(): Promise<void> {
       continue;
     }
     try {
-      await prisma.invoiceRecord.update({
-        where: { id: row.id },
-        data: { activeSlot: key },
-      });
+      await prisma.$executeRaw`
+        UPDATE "InvoiceRecord" SET "activeSlot" = ${key} WHERE "id" = ${row.id}
+      `;
     } catch (err) {
       if (!isUniqueConstraintError(err)) {
         throw err;

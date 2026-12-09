@@ -10,8 +10,27 @@ export const STALE_PENDING_AFTER_MS = 45_000;
 
 export const ISSUE_LOCK_TTL_MS = 70_000;
 
+/**
+ * How often the background job looks at invoices still waiting on ezPay,
+ * and the minimum gap before that job may query or issue the same merchant order number again.
+ */
+export const CONFIRM_RECHECK_INTERVAL_MS = 5 * 60 * 1000;
+
 /** Merchant-visible alert: still unconfirmed after this long. */
 export const PENDING_CONFIRMATION_ALERT_AFTER_MS = 60 * 60 * 1000;
+
+/** Repeating check interval. Values below five minutes use the default. */
+export function invoiceConfirmIntervalMs(raw: string | undefined): number {
+  const parsed = Number(raw);
+  if (
+    Number.isFinite(parsed) &&
+    parsed >= CONFIRM_RECHECK_INTERVAL_MS &&
+    parsed <= 60 * 60 * 1000
+  ) {
+    return parsed;
+  }
+  return CONFIRM_RECHECK_INTERVAL_MS;
+}
 
 export const PENDING_CONFIRMATION_STATUS = "PENDING_CONFIRMATION";
 

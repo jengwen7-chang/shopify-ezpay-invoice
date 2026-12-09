@@ -102,6 +102,11 @@ function clientFor(fetchImpl: typeof fetch, timeoutMs = 1000): EzPayClient {
   );
 }
 
+async function setUpdatedMinutesAgo(id: string, minutes: number) {
+  const at = new Date(Date.now() - minutes * 60 * 1000);
+  await prisma.$executeRaw`UPDATE "InvoiceRecord" SET "updatedAt" = ${at} WHERE "id" = ${id}`;
+}
+
 function merchantOrderFromBody(body: string): string {
   const encrypted = new URLSearchParams(body).get("PostData_") ?? "";
   const decrypted = aesDecryptEzPay(encrypted, HASH_KEY, HASH_IV);
@@ -560,7 +565,7 @@ describe("invoice issue safety", () => {
       baseSettings,
       `SH${id}`,
     );
-    await prisma.invoiceRecord.create({
+    const created = await prisma.invoiceRecord.create({
       data: {
         shop: SHOP,
         shopifyOrderId: id,
@@ -572,9 +577,9 @@ describe("invoice issue safety", () => {
         activeSlot: `${SHOP}:${id}`,
         lastErrorCode: "NETWORK_AMBIGUOUS_ERROR",
         rawRequestJson: JSON.stringify(mapped),
-        updatedAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
       },
     });
+    await setUpdatedMinutesAgo(created.id, 6);
 
     let issueCalls = 0;
     const summary = await confirmPendingInvoices({
@@ -606,7 +611,7 @@ describe("invoice issue safety", () => {
   it("background reissue after INV20006 keeps the stored MerchantOrderNo", async () => {
     const id = "5912345678915";
     const mapped = mapShopifyOrderToEzPayIssue(order(id), baseSettings, `SH${id}`);
-    await prisma.invoiceRecord.create({
+    const created = await prisma.invoiceRecord.create({
       data: {
         shop: SHOP,
         shopifyOrderId: id,
@@ -618,9 +623,9 @@ describe("invoice issue safety", () => {
         activeSlot: `${SHOP}:${id}`,
         lastErrorCode: "KEY10014",
         rawRequestJson: JSON.stringify(mapped),
-        updatedAt: new Date(Date.now() - 10 * 60 * 1000),
       },
     });
+    await setUpdatedMinutesAgo(created.id, 6);
     const numbers: string[] = [];
     await confirmPendingInvoices({
       resolveClient: async () =>
@@ -646,13 +651,46 @@ describe("invoice issue safety", () => {
     expect(row.merchantOrderNo).toBe(`SH${id}`);
   });
 
+  it("does not query the same merchant order number again within five minutes", async () => {
+    const id = "5912345678919";
+    const mapped = mapShopifyOrderToEzPayIssue(order(id), baseSettings, `SH${id}`);
+    const created = await prisma.invoiceRecord.create({
+      data: {
+        shop: SHOP,
+        shopifyOrderId: id,
+        shopifyOrderName: "#8919",
+        merchantOrderNo: `SH${id}`,
+        status: "PENDING_CONFIRMATION",
+        totalAmt: mapped.totalAmt,
+        remainAmt: mapped.totalAmt,
+        activeSlot: `${SHOP}:${id}`,
+        lastErrorCode: "KEY10014",
+        rawRequestJson: JSON.stringify(mapped),
+      },
+    });
+    await setUpdatedMinutesAgo(created.id, 4);
+    let calls = 0;
+    const summary = await confirmPendingInvoices({
+      resolveClient: async () =>
+        clientFor(async () => {
+          calls += 1;
+          throw new Error("scheduler should wait");
+        }),
+    });
+    expect(calls).toBe(0);
+    expect(summary.checked).toBe(0);
+    const row = await prisma.invoiceRecord.findFirstOrThrow();
+    expect(row.status).toBe("PENDING_CONFIRMATION");
+    expect(row.merchantOrderNo).toBe(`SH${id}`);
+  });
+
   it("reissues only the oldest unknown merchant number when several are unconfirmed", async () => {
     const id = "5912345678918";
     const olderNo = `SH${id}_2`;
     const newerNo = `SH${id}_3`;
     const olderMapped = mapShopifyOrderToEzPayIssue(order(id), baseSettings, olderNo);
     const newerMapped = mapShopifyOrderToEzPayIssue(order(id), baseSettings, newerNo);
-    await prisma.invoiceRecord.create({
+    const older = await prisma.invoiceRecord.create({
       data: {
         shop: SHOP,
         shopifyOrderId: id,
@@ -661,11 +699,12 @@ describe("invoice issue safety", () => {
         status: "PENDING_CONFIRMATION",
         totalAmt: olderMapped.totalAmt,
         remainAmt: olderMapped.totalAmt,
+        activeSlot: `${SHOP}:${id}`,
         lastErrorCode: "KEY10014",
         rawRequestJson: JSON.stringify(olderMapped),
       },
     });
-    await prisma.invoiceRecord.create({
+    const newer = await prisma.invoiceRecord.create({
       data: {
         shop: SHOP,
         shopifyOrderId: id,
@@ -678,6 +717,8 @@ describe("invoice issue safety", () => {
         rawRequestJson: JSON.stringify(newerMapped),
       },
     });
+    await setUpdatedMinutesAgo(older.id, 6);
+    await setUpdatedMinutesAgo(newer.id, 6);
     const numbers: string[] = [];
     await confirmPendingInvoices({
       resolveClient: async () =>

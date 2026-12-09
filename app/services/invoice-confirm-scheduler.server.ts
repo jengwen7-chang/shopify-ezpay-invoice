@@ -1,14 +1,5 @@
 import { confirmPendingInvoices } from "./invoice-issue.server";
-
-const DEFAULT_INTERVAL_MS = 120_000;
-
-function readIntervalMs(): number {
-  const parsed = Number(process.env.INVOICE_CONFIRM_INTERVAL_MS);
-  if (Number.isFinite(parsed) && parsed >= 15_000 && parsed <= 3_600_000) {
-    return parsed;
-  }
-  return DEFAULT_INTERVAL_MS;
-}
+import { invoiceConfirmIntervalMs } from "./invoice-outcome";
 
 /**
  * Re-checks invoices stuck after an uncertain ezPay response.
@@ -33,8 +24,9 @@ export function startInvoiceConfirmScheduler(): void {
     });
   };
 
-  const starter = setTimeout(run, 15_000);
-  const timer = setInterval(run, readIntervalMs());
-  starter.unref?.();
+  const timer = setInterval(
+    run,
+    invoiceConfirmIntervalMs(process.env.INVOICE_CONFIRM_INTERVAL_MS),
+  );
   timer.unref?.();
 }
