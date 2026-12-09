@@ -116,6 +116,38 @@ describe("settings form messages", () => {
     expect(String((response as { message: string }).message)).toMatch(/HashKey/);
     expect(upsert).not.toHaveBeenCalled();
   });
+
+  it("rejects a tax rate other than 5 and does not save", async () => {
+    upsert.mockClear();
+    const { action } = await import("../app/routes/app.settings");
+    const body = new URLSearchParams({
+      ezpayEnvironment: "sandbox",
+      ezpayMerchantId: "3622183",
+      ezpayHashKey: "",
+      ezpayHashIv: "",
+      autoIssueTrigger: "orders_paid",
+      issueMode: "immediate",
+      scheduleDays: "7",
+      autoVoidOnCancel: "true",
+      autoAllowanceOnRefund: "false",
+      defaultTaxType: "1",
+      defaultTaxRate: "0.05",
+      defaultB2cCarrierMode: "ezpay_member",
+      enableBarcodeVerify: "true",
+    });
+    const response = await action({
+      request: new Request("https://app.example/app/settings", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body,
+      }),
+      params: {},
+      context: {},
+    } as never);
+    expect(response).toMatchObject({ ok: false });
+    expect(String((response as { message: string }).message)).toMatch(/稅率/);
+    expect(upsert).not.toHaveBeenCalled();
+  });
 });
 
 describe("per-shop ezPay credentials", () => {

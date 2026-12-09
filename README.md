@@ -165,6 +165,8 @@ EZPAY_HASH_IV=
 
 ## 部署
 
+發票確認、作廢隔日重試，以及每日對帳，都在同一個 Node 行程裡用計時器執行。主機必須一直開著，例如 Docker、Fly.io 或 Render 的 Web Service。只在有請求時才啟動的 serverless 函式不會跑這些計時器，待確認的發票就不會被自動查詢。若主機不能常駐，請設定 `CRON_SECRET`，用外部排程呼叫 `GET` 或 `POST /internal/confirm-pending-invoices`，標頭帶 `Authorization: Bearer <CRON_SECRET>`。
+
 1. 用下面其中一種方式把這個 Node 程式跑在公開的 HTTPS 網址上。
 2. 設定 `.env.example` 裡的變數。正式環境一定要有 `CREDENTIALS_ENCRYPTION_KEY` 和 `SHOPIFY_API_SECRET`。
 3. 把 `shopify.app.toml` 的 `application_url`、redirect URL 和 App Proxy URL 改成那個 HTTPS 網址（或在 Dev Dashboard 改）。
@@ -243,7 +245,8 @@ fly deploy
 - 沒有超商列印合約時，不要送 `KioskPrintFlag=1`。ezPay 會回 `INV90005`，平台原文是「期間內無Kiosk可用合約」。對照表上的通用說明是「未簽定合約或合約已到期」；程式會把平台原文接在後面。預設不送這個旗標。會員載具（CarrierType=2）不需要它。
 - CarrierType=2 用訂單 email 當載具，所以訂單必須有 email。沒有 email 時改開紙本（`PrintFlag=Y`）。
 - 買家沒選載具時，預設是 ezPay 會員載具（有 email）或紙本（沒有 email）。可在設定改成一律紙本。
-- 公司戶（B2B）必須有正確統一編號和公司抬頭，`PrintFlag=Y`，不能有載具或愛心碼。品項金額是未稅，加總等於銷售額；稅額另計。例如含稅 251、稅率 5% 時，未稅 239、稅額 12。
+- 公司戶（B2B）必須有正確統一編號和公司抬頭，`PrintFlag=Y`，不能有載具或愛心碼。品項金額是未稅，加總等於銷售額；稅額另計。例如含稅 251、稅率 5% 時，未稅 239、稅額 12。測試站接受另一種稅額四捨五入，只要銷售額加稅額等於總額。開立仍用原本的拆法；要不要換成另一種是會計決定。
+- 手機條碼 `/ABC+123` 用目前的編碼送出後，查詢回來仍是 `/ABC+123`。
 - 個人捐贈要帶 ezPay 上存在的愛心碼（測試環境曾用 `168001`）。捐贈不使用載具。
 - 取消訂單會作廢「已開立」的發票。退款會開折讓，不會作廢。若取消和全額退款幾乎同時發生，而退款 webhook 先被處理，會先開出全額折讓；作廢只處理已開立、部分折讓、待觸發和預約，不會再去作廢那張已全額折讓的發票。
 - 通知信補發要另外向 ezPay 申請開通通知 API。

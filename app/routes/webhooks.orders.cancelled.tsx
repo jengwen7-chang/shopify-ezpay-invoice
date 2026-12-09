@@ -34,15 +34,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         return { retryable: true };
       }
 
-      const orderId = extractNumericShopifyId(
-        String((payload as Record<string, unknown>).id ?? ""),
-      );
+      const body = payload as Record<string, unknown>;
+      const orderId = extractNumericShopifyId(String(body.id ?? ""));
+      const fulfillment = body.fulfillment_status;
       try {
         const record = await handleOrderCancelledInvoice({
           shop,
           admin,
           shopifyOrderId: orderId,
           reason: "訂單取消",
+          fulfillmentStatus:
+            fulfillment == null || fulfillment === ""
+              ? null
+              : String(fulfillment),
         });
         if (record && invoiceIssueNeedsWebhookRetry(record)) {
           return { retryable: true };

@@ -28,12 +28,26 @@ import {
   AMBIGUOUS_EZPAY_STATUSES,
   DUPLICATE_MERCHANT_ORDER_STATUS,
   LOCAL_PREFLIGHT_ERROR_CODES,
+  AUTO_RESEND_STOP_AFTER_MS,
+  isSystemicIssueError,
 } from "./invoice-outcome";
+import {
+  countsAsLiveInvoice,
+  invoiceMatchesChannel,
+  issueBlockForOrder,
+  planVoidFailure,
+  reissueBlockReason,
+  scheduledSearchOutcome,
+  shopChannel,
+  type IssueBlock,
+  type ShopChannel,
+} from "./invoice-policy";
 import {
   OrderInvoiceValidationError,
   buildMerchantOrderNo,
   buildReissueMerchantOrderNo,
   mapShopifyOrderToEzPayIssue,
+  orderPricedAs,
   type NormalizedShopifyOrder,
   type ParsedInvoiceAttributes,
   type ShopInvoiceMappingSettings,
@@ -91,6 +105,7 @@ interface IssueContext {
   overrideAttrs?: Partial<ParsedInvoiceAttributes>;
   /** Background job re-sends the payload we already stored. Webhooks remap the order. */
   preferStored: boolean;
+  channel: ShopChannel;
 }
 
 interface IssuePlan {
@@ -362,6 +377,12 @@ async function markDefinitiveFailure(
       ...(rawResponseJson !== undefined ? { rawResponseJson } : {}),
     },
   });
+  if (isSystemicIssueError(code)) {
+    await prisma.shopSettings.update({
+      where: { shop: ctx.shop },
+      data: { issuePausedReason: code },
+    });
+  }
   return remember(ctx.admin, updated);
 }
 
@@ -399,7 +420,17 @@ async function attemptVoidIssued(
       invoiceNumber: record.invoiceNumber,
       invalidReason: reason,
     });
-    if (res.status === "SUCCESS" && (res.httpStatus ?? 200) < 500) {
+    if (
+      (res.status === "SUCCESS" && (res.httpStatus ?? 200) < 500) ||
+      res.status === "LIB10005"
+    ) {
+      if (res.status === "LIB10005") {
+        console.info(
+          "[ezpay] invoice already voided at ezPay",
+          record.invoiceNumber,
+          "LIB10005",
+        );
+      }
       const voided = await prisma.invoiceRecord.update({
         where: { id: record.id },
         data: {
@@ -409,20 +440,34 @@ async function attemptVoidIssued(
           voidReason: reason,
           remainAmt: 0,
           lastErrorCode: null,
-          lastErrorMessage: null,
+          lastErrorMessage:
+            res.status === "LIB10005"
+              ? "ezPay 回覆此發票已經作廢（LIB10005），紀錄已標成作廢。"
+              : null,
+          warningCode: null,
+          voidRetryAfter: null,
           rawResponseJson: res.rawText,
         },
       });
       return remember(ctx.admin, voided);
     }
+    const plan = planVoidFailure({
+      code: res.status,
+      detail: res.errorDescription ?? res.message,
+      remainAmt: record.remainAmt,
+      voidRetryCount: record.voidRetryCount,
+      lastErrorCode: record.lastErrorCode,
+    });
     const kept = await prisma.invoiceRecord.update({
       where: { id: record.id },
       data: {
+        ...(plan.status ? { status: plan.status } : {}),
         voidReason: reason,
-        lastErrorCode: res.status,
-        lastErrorMessage: clip(
-          res.errorDescription ?? res.message ?? "作廢失敗",
-        ),
+        lastErrorCode: plan.lastErrorCode,
+        lastErrorMessage: clip(plan.lastErrorMessage ?? res.status),
+        ...(plan.warningCode !== undefined ? { warningCode: plan.warningCode } : {}),
+        voidRetryCount: plan.voidRetryCount,
+        voidRetryAfter: plan.voidRetryAfter,
         rawResponseJson: res.rawText,
       },
     });
@@ -570,6 +615,35 @@ async function dispatchQuery(
     );
   }
 
+  const scheduledSearch = scheduledSearchOutcome({
+    status:
+      record.status === "SCHEDULED" || requestedIssueStatus(record) === "3"
+        ? "SCHEDULED"
+        : record.status,
+    createStatusTime: record.createStatusTime,
+    searchStatus: search.status,
+  });
+  if (scheduledSearch === "still_scheduled") {
+    const waiting = await prisma.invoiceRecord.update({
+      where: { id: record.id },
+      data: {
+        status: "SCHEDULED",
+        lastErrorCode: null,
+        lastErrorMessage: null,
+      },
+    });
+    return remember(ctx.admin, waiting);
+  }
+  if (scheduledSearch === "overdue") {
+    return markDefinitiveFailure(
+      ctx,
+      record,
+      "IMG20004",
+      "預約開立日已過，向 ezPay 查詢仍回 IMG20004（必要資料不齊全）。",
+      search.rawText,
+    );
+  }
+
   if (
     search.status === "SUCCESS" &&
     search.result &&
@@ -682,8 +756,25 @@ async function dispatchIssue(
         status: { in: [...LIVE_INVOICE_STATUSES] },
       },
     });
-    if (liveOther) {
+    if (liveOther && invoiceMatchesChannel(liveOther, ctx.channel)) {
       return liveOther;
+    }
+  }
+  if (
+    ctx.settings.verifyBarcodeBeforeIssue &&
+    input.carrierType === "0" &&
+    input.carrierNum
+  ) {
+    const checked = await ctx.client.checkBarCode(input.carrierNum);
+    if (!(checked.status === "SUCCESS" && checked.result?.IsExist === "Y")) {
+      input = input.buyerEmail
+        ? {
+            ...input,
+            carrierType: "2",
+            carrierNum: input.buyerEmail,
+            printFlag: "N",
+          }
+        : { ...input, carrierType: "", carrierNum: "", printFlag: "Y" };
     }
   }
   const prepared = await prisma.invoiceRecord.update({
@@ -692,6 +783,8 @@ async function dispatchIssue(
       ...fieldsFromInput(input),
       status: "PENDING",
       activeSlot: slot ?? activeSlotFor(ctx.shop, record.shopifyOrderId),
+      environment: ctx.channel.environment,
+      merchantId: ctx.channel.merchantId,
       lastErrorCode: null,
       lastErrorMessage: null,
     },
@@ -801,6 +894,8 @@ async function startNewIssue(
           buyerEmail: ctx.order.email,
           totalAmt: Math.max(0, Math.round(ctx.order.totalPrice)),
           remainAmt: Math.max(0, Math.round(ctx.order.totalPrice)),
+          environment: ctx.channel.environment,
+          merchantId: ctx.channel.merchantId,
         },
       });
     } catch (err) {
@@ -820,31 +915,140 @@ async function clearSlotsForOrder(shop: string, shopifyOrderId: string) {
   });
 }
 
+async function saveBlockedIssue(
+  shop: string,
+  order: NormalizedShopifyOrder,
+  channel: ShopChannel,
+  block: IssueBlock,
+): Promise<InvoiceRecord> {
+  const merchantOrderNo = buildMerchantOrderNo(order.shopifyOrderId);
+  const existing = await prisma.invoiceRecord.findFirst({
+    where: { environment: channel.environment, merchantId: channel.merchantId, merchantOrderNo },
+  });
+  const data = {
+    status: block.status,
+    activeSlot: null as string | null,
+    lastErrorCode: block.code,
+    lastErrorMessage: block.message,
+    environment: channel.environment,
+    merchantId: channel.merchantId,
+    shopifyOrderName: order.orderName,
+    buyerName: order.customerName,
+    buyerEmail: order.email,
+    totalAmt: Math.max(0, Math.round(order.totalPrice)),
+    remainAmt: Math.max(0, Math.round(order.totalPrice)),
+  };
+  if (existing) {
+    if (countsAsLiveInvoice(existing)) return existing;
+    return prisma.invoiceRecord.update({ where: { id: existing.id }, data });
+  }
+  return prisma.invoiceRecord.create({
+    data: {
+      shop,
+      shopifyOrderId: order.shopifyOrderId,
+      merchantOrderNo,
+      ...data,
+    },
+  });
+}
+
+async function queueWhilePaused(
+  shop: string,
+  order: NormalizedShopifyOrder,
+  channel: ShopChannel,
+  reason: string,
+): Promise<InvoiceRecord> {
+  const merchantOrderNo = buildMerchantOrderNo(order.shopifyOrderId);
+  const existing = await prisma.invoiceRecord.findFirst({
+    where: { environment: channel.environment, merchantId: channel.merchantId, merchantOrderNo },
+  });
+  if (existing) return existing;
+  return prisma.invoiceRecord.create({
+    data: {
+      shop,
+      shopifyOrderId: order.shopifyOrderId,
+      shopifyOrderName: order.orderName,
+      merchantOrderNo,
+      status: "QUEUED",
+      activeSlot: activeSlotFor(shop, order.shopifyOrderId),
+      environment: channel.environment,
+      merchantId: channel.merchantId,
+      buyerName: order.customerName,
+      buyerEmail: order.email,
+      totalAmt: Math.max(0, Math.round(order.totalPrice)),
+      remainAmt: Math.max(0, Math.round(order.totalPrice)),
+      lastErrorCode: "ISSUE_PAUSED",
+      lastErrorMessage: reason,
+    },
+  });
+}
+
 async function decideAndIssue(
   params: IssueInvoiceForOrderParams,
 ): Promise<InvoiceRecord> {
   const mode: IssueInvoiceMode =
     params.mode ?? (params.forceRetry ? "retry-same" : "auto");
-  const settings = await getOrCreateShopSettings(params.shop);
+  let settings = await getOrCreateShopSettings(params.shop);
+  let channel = shopChannel(settings);
+  if (!settings.invoiceChannelBackfilled) {
+    await prisma.invoiceRecord.updateMany({
+      where: { shop: params.shop, merchantId: "" },
+      data: { environment: channel.environment, merchantId: channel.merchantId },
+    });
+    settings = await prisma.shopSettings.update({
+      where: { shop: params.shop },
+      data: { invoiceChannelBackfilled: true },
+    });
+    channel = shopChannel(settings);
+  }
   const records = await prisma.invoiceRecord.findMany({
     where: { shop: params.shop, shopifyOrderId: params.order.shopifyOrderId },
     orderBy: { createdAt: "asc" },
   });
+  const otherChannelIds = records
+    .filter((row) => row.activeSlot && !invoiceMatchesChannel(row, channel))
+    .map((row) => row.id);
+  if (otherChannelIds.length > 0) {
+    await prisma.invoiceRecord.updateMany({
+      where: { id: { in: otherChannelIds } },
+      data: { activeSlot: null },
+    });
+  }
+  const visible = records.filter((row) => invoiceMatchesChannel(row, channel));
 
-  const live = [...records].reverse().find((row) => LIVE.has(row.status));
-  if (live) {
+  const live = [...visible].reverse().find((row) => countsAsLiveInvoice(row));
+  if (live && mode !== "reissue-voided") {
     return live;
   }
 
-  const outstanding = records
+  let issueOrder = params.order;
+  if (mode !== "reissue-voided") {
+    const block = issueBlockForOrder(issueOrder, settings);
+    if (block) {
+      const skipped = await saveBlockedIssue(params.shop, issueOrder, channel, block);
+      return remember(params.admin, skipped);
+    }
+  }
+  if (settings.issuePausedReason && mode === "auto" && visible.length === 0) {
+    const queued = await queueWhilePaused(
+      params.shop,
+      issueOrder,
+      channel,
+      `開立已暫停（${settings.issuePausedReason}）。修好設定後可一次重試失敗與排隊中的訂單。`,
+    );
+    return remember(params.admin, queued);
+  }
+
+  const outstanding = visible
     .filter(
       (row) =>
         row.status === "PENDING" ||
+        row.status === "QUEUED" ||
         row.status === PENDING_CONFIRMATION_STATUS ||
         isAmbiguousFailureRecord(row),
     )
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-  const definitiveFailed = [...records]
+  const definitiveFailed = [...visible]
     .reverse()
     .find(
       (row) =>
@@ -852,9 +1056,21 @@ async function decideAndIssue(
         !isLocalPreflightError(row.lastErrorCode) &&
         !isAmbiguousFailureRecord(row),
     );
-  const closed = [...records]
+  const closed = [...visible]
     .reverse()
     .find((row) => row.status === "VOIDED" || row.status === "CANCELLED");
+
+  if (mode === "reissue-voided") {
+    if (!closed) {
+      throw new Error("只有已作廢或已取消的發票可以換新編號重開。");
+    }
+    const allowances = await prisma.allowanceRecord.findMany({
+      where: { invoiceRecordId: closed.id },
+    });
+    const blocked = reissueBlockReason(closed, allowances);
+    if (blocked) throw new Error(blocked);
+    issueOrder = orderPricedAs(params.order, closed.totalAmt);
+  }
 
   if (outstanding.length === 0 && mode === "auto") {
     if (definitiveFailed) {
@@ -872,11 +1088,12 @@ async function decideAndIssue(
   const ctx: IssueContext = {
     shop: params.shop,
     admin: params.admin,
-    order: params.order,
+    order: issueOrder,
     settings,
     client,
     overrideAttrs: params.overrideAttrs,
     preferStored: false,
+    channel,
   };
 
   const oldestUnknownId = outstanding[0]?.id;
@@ -885,6 +1102,9 @@ async function decideAndIssue(
     if (row.id !== oldestUnknownId) {
       plan.reissuesLeft = 0;
       plan.onNotFound = row.voidReason ? "cancel" : "leave";
+    }
+    if (row.status === "QUEUED") {
+      return dispatchIssue(ctx, row, plan);
     }
     const updated = await runQueryThenMaybeIssue(ctx, row, plan);
     if (
@@ -900,11 +1120,12 @@ async function decideAndIssue(
     where: { shop: params.shop, shopifyOrderId: params.order.shopifyOrderId },
     orderBy: { createdAt: "asc" },
   });
-  const liveAfter = [...after].reverse().find((row) => LIVE.has(row.status));
-  if (liveAfter) {
+  const afterVisible = after.filter((row) => invoiceMatchesChannel(row, channel));
+  const liveAfter = [...afterVisible].reverse().find((row) => countsAsLiveInvoice(row));
+  if (liveAfter && mode !== "reissue-voided") {
     return liveAfter;
   }
-  const stillUnknown = after.find(
+  const stillUnknown = afterVisible.find(
     (row) =>
       row.status === "PENDING" ||
       row.status === PENDING_CONFIRMATION_STATUS ||
@@ -918,7 +1139,7 @@ async function decideAndIssue(
     await clearSlotsForOrder(params.shop, params.order.shopifyOrderId);
     const merchantOrderNo = nextReissueMerchantOrderNo(
       params.order.shopifyOrderId,
-      after,
+      afterVisible,
     );
     return startNewIssue(ctx, merchantOrderNo, null, {
       issueCalls: 0,
@@ -928,7 +1149,7 @@ async function decideAndIssue(
     });
   }
 
-  const failedAfter = [...after]
+  const failedAfter = [...afterVisible]
     .reverse()
     .find(
       (row) =>
@@ -945,7 +1166,7 @@ async function decideAndIssue(
   if (failedAfter && mode === "auto") {
     return failedAfter;
   }
-  const closedAfter = [...after]
+  const closedAfter = [...afterVisible]
     .reverse()
     .find((row) => row.status === "VOIDED" || row.status === "CANCELLED");
   if (closedAfter) {
@@ -953,11 +1174,12 @@ async function decideAndIssue(
   }
 
   const preflight =
-    [...after]
+    [...afterVisible]
       .reverse()
       .find(
         (row) =>
-          row.status === "FAILED" && isLocalPreflightError(row.lastErrorCode),
+          row.status === "SKIPPED" ||
+          (row.status === "FAILED" && isLocalPreflightError(row.lastErrorCode)),
       ) ?? null;
   const merchantOrderNo = preflight
     ? numberForPreflight(params.order.shopifyOrderId, after, preflight)
@@ -1042,6 +1264,48 @@ export async function issueInvoiceForOrder(
  * Shopify order webhook entry. A duplicate delivery of an order that already
  * has an invoice does not call ezPay again. Unknown results ask Shopify to retry.
  */
+export async function retryPausedAndFailedInvoices(params: {
+  shop: string;
+  admin?: AdminGraphqlClient;
+  loadOrder?: (shopifyOrderId: string) => Promise<NormalizedShopifyOrder | null>;
+  ezPayClient?: EzPayClient;
+}): Promise<InvoiceRecord[]> {
+  await prisma.shopSettings.update({
+    where: { shop: params.shop },
+    data: { issuePausedReason: null },
+  });
+  const rows = await prisma.invoiceRecord.findMany({
+    where: {
+      shop: params.shop,
+      OR: [
+        { status: "QUEUED" },
+        {
+          status: "FAILED",
+          NOT: { lastErrorCode: { in: [...LOCAL_PREFLIGHT_ERROR_CODES] } },
+        },
+      ],
+    },
+    orderBy: { createdAt: "asc" },
+  });
+  const results: InvoiceRecord[] = [];
+  for (const row of rows) {
+    const loaded = params.loadOrder
+      ? await params.loadOrder(row.shopifyOrderId)
+      : placeholderOrder(row);
+    if (!loaded) continue;
+    results.push(
+      await issueInvoiceForOrder({
+        shop: params.shop,
+        admin: params.admin,
+        order: loaded,
+        mode: "retry-same",
+        ezPayClient: params.ezPayClient,
+      }),
+    );
+  }
+  return results;
+}
+
 export async function issueFromShopifyWebhook(
   params: IssueInvoiceForOrderParams,
 ): Promise<{ retryable: true } | void> {
@@ -1090,6 +1354,7 @@ export async function confirmInvoiceRecord(params: {
       settings,
       client,
       preferStored: !params.order,
+      channel: shopChannel(settings),
     };
     const plan = planForRecord(fresh);
     if (params.onNotFound) {
@@ -1128,6 +1393,7 @@ export async function confirmPendingInvoices(options?: {
   const records = await prisma.invoiceRecord.findMany({
     where: {
       updatedAt: { lt: recheckBefore },
+      createdAt: { gt: new Date(now.getTime() - AUTO_RESEND_STOP_AFTER_MS) },
       OR: [
         { status: PENDING_CONFIRMATION_STATUS },
         { status: "PENDING" },
@@ -1224,6 +1490,7 @@ export async function confirmPendingInvoices(options?: {
             settings,
             client,
             preferStored: true,
+            channel: shopChannel(settings),
           };
           let updated = await runQueryThenMaybeIssue(ctx, fresh, plan);
           if (

@@ -176,6 +176,19 @@ export class EzPayClient {
     this.timeoutMs = resolveTimeoutMs(options.timeoutMs);
   }
 
+  /** Host and merchant id only. Hash keys stay private. */
+  describeChannel(): {
+    environment: EzPayConfig["environment"];
+    merchantId: string;
+    host: string;
+  } {
+    return {
+      environment: this.config.environment,
+      merchantId: this.config.merchantId,
+      host: new URL(this.baseUrl).host,
+    };
+  }
+
   private async fetchWithTimeout(
     url: string,
     init: RequestInit,
@@ -271,7 +284,8 @@ export class EzPayClient {
   async issueInvoice(
     input: IssueInvoiceInput,
   ): Promise<EzPayApiResponse<IssueInvoiceResult>> {
-    // ezPay spec requires rawurlencode() on CarrierNum when provided
+    // rawUrlEncode here, then httpBuildQuery encodes again (`/ABC+123` → `%252FABC%252B123`).
+    // The ezPay test site accepted that PostData and search returned `/ABC+123`. Keep it.
     const encodedCarrierNum =
       input.carrierNum && input.carrierNum.trim().length > 0
         ? rawUrlEncode(input.carrierNum.trim())

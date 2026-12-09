@@ -1,6 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { confirmPendingInvoices } from "~/services/invoice-issue.server";
+import { runDueReconcile } from "~/services/reconcile.server";
+import { retryDueInvoiceVoids } from "~/services/invoice-workflow.server";
 
 /**
  * Optional external trigger for the same check the in-process timer runs.
@@ -16,7 +18,9 @@ async function run(request: Request): Promise<Response> {
     return new Response("Unauthorized", { status: 401 });
   }
   const summary = await confirmPendingInvoices();
-  return Response.json(summary);
+  const voidRetries = await retryDueInvoiceVoids();
+  await runDueReconcile();
+  return Response.json({ ...summary, voidRetries });
 }
 
 function bearerMatches(header: string, secret: string): boolean {

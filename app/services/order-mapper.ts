@@ -9,6 +9,7 @@ import {
   validateMobileBarcodeFormat,
   validateTaiwanUbn,
 } from "./ezpay/validators";
+import { splitTax, type TaxSplitStrategy } from "./tax-split";
 
 export const EZPAY_ATTR_KEYS = {
   invoiceType: "ezpay_invoice_type", // "personal" | "company" | "donate"
@@ -34,11 +35,15 @@ export interface ParsedInvoiceAttributes {
 
 export interface NormalizedOrderLineItem {
   title: string;
+  variantTitle?: string;
   quantity: number;
   /** Tax-inclusive unit price (in shop currency, TWD integer or decimal) */
   unitPrice: number;
   /** Total discount allocated to this line item (positive number) */
   totalDiscount: number;
+  giftCard?: boolean;
+  /** 1 taxable, 2 zero-rated, 3 exempt. Used only when mixed tax is enabled. */
+  itemTaxType?: "1" | "2" | "3";
 }
 
 export interface NormalizedShopifyOrder {
@@ -53,6 +58,13 @@ export interface NormalizedShopifyOrder {
   lineItems: NormalizedOrderLineItem[];
   attributes: Array<{ key?: string; name?: string; value?: string | null }>;
   createdAt?: string;
+  /** Shop currency. Missing means TWD so older payloads keep working. */
+  currency?: string;
+  cancelledAt?: string | null;
+  financialStatus?: string | null;
+  fulfillmentStatus?: string | null;
+  totalTip?: number;
+  taxesIncluded?: boolean;
 }
 
 export interface ShopInvoiceMappingSettings {
@@ -61,6 +73,10 @@ export interface ShopInvoiceMappingSettings {
   defaultTaxType: string; // "1" | "2" | "3"
   defaultTaxRate: number;
   defaultB2cCarrierMode: string; // "ezpay_member" | "print"
+  defaultCustomsClearance?: string;
+  mixedTaxEnabled?: boolean;
+  tipHandling?: string; // "include_in_total" | "exclude"
+  verifyBarcodeBeforeIssue?: boolean;
 }
 
 export interface EzPayLineItemEntry {
@@ -69,6 +85,7 @@ export interface EzPayLineItemEntry {
   unit: string;
   price: number;
   amt: number;
+  itemTaxType?: "1" | "2" | "3";
 }
 
 export class OrderInvoiceValidationError extends Error {
@@ -252,23 +269,67 @@ export function normalizeRestOrderWebhook(
       return [
         {
           title: String(item.title ?? item.name ?? "商品"),
+          variantTitle: stringOrEmpty(item.variant_title),
           quantity,
           unitPrice: Number(item.price ?? 0),
           totalDiscount,
+          giftCard: item.gift_card === true,
+          itemTaxType: lineItemTaxType(item),
         },
       ];
     }),
     attributes: noteAttributes,
     createdAt: typeof payload.created_at === "string" ? payload.created_at : undefined,
+    currency: stringOrEmpty(payload.currency) || undefined,
+    cancelledAt:
+      typeof payload.cancelled_at === "string" && payload.cancelled_at
+        ? payload.cancelled_at
+        : null,
+    financialStatus: stringOrEmpty(payload.financial_status) || null,
+    fulfillmentStatus: stringOrEmpty(payload.fulfillment_status) || null,
+    totalTip: Math.round(Number(payload.total_tip_received ?? 0)),
+    taxesIncluded: payload.taxes_included === true,
   };
 }
 
-function sanitizeItemTitle(title: string, maxChars = 28): string {
-  const cleaned = title
-    .replace(/\|/g, " ")
-    .replace(/[\r\n\t]+/g, " ")
+function stringOrEmpty(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function lineItemTaxType(
+  item: Record<string, unknown>,
+): "1" | "2" | "3" | undefined {
+  const properties = Array.isArray(item.properties)
+    ? (item.properties as Array<{ name?: string; value?: string }>)
+    : [];
+  const fromProperty = properties.find(
+    (property) => (property.name ?? "").trim() === "ezpay_item_tax_type",
+  );
+  const raw = String(fromProperty?.value ?? item.ezpay_item_tax_type ?? "").trim();
+  if (raw === "1" || raw === "2" || raw === "3") return raw;
+  return undefined;
+}
+
+/** Strip control characters (ezPay INV10019). Optional max length is in Unicode code points. */
+export function cleanText(value: string, maxChars?: number): string {
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+  if (maxChars == null) return cleaned;
+  return Array.from(cleaned).slice(0, maxChars).join("");
+}
+
+function itemDisplayTitle(title: string, variantTitle?: string): string {
+  const variant = cleanText(variantTitle ?? "");
+  const usableVariant =
+    variant && variant.toLowerCase() !== "default title" ? variant : "";
+  const combined = usableVariant ? `${title} ${usableVariant}` : title;
+  return sanitizeItemTitle(combined, 30);
+}
+
+function sanitizeItemTitle(title: string, maxChars = 30): string {
+  const cleaned = cleanText(title).replace(/\|/g, " ").replace(/\s+/g, " ").trim();
   const chars = Array.from(cleaned);
   return (chars.slice(0, maxChars).join("") || "商品").trim();
 }
@@ -320,7 +381,7 @@ export function buildReconciledItems(
 
     if (unitPrice > 0 && remainder === 0) {
       entries.push({
-        name: sanitizeItemTitle(src.title),
+        name: sanitizeItemTitle(src.title, 30),
         count: src.count,
         unit: src.unit ?? "件",
         price: unitPrice,
@@ -329,14 +390,14 @@ export function buildReconciledItems(
     } else if (src.count > 1 && unitPrice > 0 && remainder > 0) {
       // Split 1 unit to absorb remainder while preserving count * price === amt
       entries.push({
-        name: sanitizeItemTitle(src.title),
+        name: sanitizeItemTitle(src.title, 30),
         count: src.count - 1,
         unit: src.unit ?? "件",
         price: unitPrice,
         amt: unitPrice * (src.count - 1),
       });
       entries.push({
-        name: sanitizeItemTitle(src.title),
+        name: sanitizeItemTitle(src.title, 30),
         count: 1,
         unit: src.unit ?? "件",
         price: unitPrice + remainder,
@@ -345,7 +406,7 @@ export function buildReconciledItems(
     } else {
       // Collapse into 1 式 when unit price would be < 1
       entries.push({
-        name: sanitizeItemTitle(src.title),
+        name: sanitizeItemTitle(src.title, 30),
         count: 1,
         unit: "式",
         price: scaledLineTotal,
@@ -386,19 +447,8 @@ export function buildReconciledItems(
     }
   }
 
-  // Enforce ezPay ItemName total length limit (280 chars across pipe-joined names)
-  const joinedLen = entries.map((e) => e.name).join("|").length;
-  if (joinedLen > 280) {
-    return [
-      {
-        name: sanitizeItemTitle(`${entries[0]?.name ?? fallbackTitle} 等${entries.length}項`),
-        count: 1,
-        unit: "式",
-        price: targetSum,
-        amt: targetSum,
-      },
-    ];
-  }
+  // Each ItemName is limited to 30 characters by the ezPay field rules.
+  // A previous 280-character collapse of the pipe-joined names is not in the spec and was removed.
 
   // Final safety check
   currentSum = entries.reduce((s, e) => s + e.amt, 0);
@@ -425,10 +475,162 @@ const TAIWAN_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 /**
  * Compute `YYYY-MM-DD` after `days` calendar days in Taiwan time (`Asia/Taipei`, UTC+8).
  */
+export function orderPricedAs(
+  order: NormalizedShopifyOrder,
+  totalAmt: number,
+): NormalizedShopifyOrder {
+  const amount = Math.max(0, Math.round(totalAmt));
+  return {
+    ...order,
+    totalPrice: amount,
+    totalShippingPrice: 0,
+    totalDiscounts: 0,
+    totalTip: 0,
+    lineItems: [
+      {
+        title: order.lineItems[0]?.title || "原發票金額",
+        quantity: 1,
+        unitPrice: amount,
+        totalDiscount: 0,
+      },
+    ],
+  };
+}
+
 export function addDaysTaiwanYyyyMmDd(baseDate: Date, days: number): string {
   const shifted = new Date(baseDate.getTime() + TAIWAN_UTC_OFFSET_MS);
   shifted.setUTCDate(shifted.getUTCDate() + Math.max(1, Math.round(days)));
   return shifted.toISOString().slice(0, 10);
+}
+
+function invoiceTotal(
+  order: NormalizedShopifyOrder,
+  settings: ShopInvoiceMappingSettings,
+): number {
+  const total = Math.max(0, Math.round(order.totalPrice));
+  if (settings.tipHandling === "exclude") {
+    return Math.max(0, total - Math.max(0, Math.round(order.totalTip ?? 0)));
+  }
+  return total;
+}
+
+function strictShopTaxType(raw: string): "1" | "2" | "3" {
+  if (raw === "1" || raw === "2" || raw === "3") return raw;
+  throw new OrderInvoiceValidationError(
+    "UNSUPPORTED_TAX_TYPE",
+    `課稅別「${raw || "空白"}」不能使用，也不會改當成應稅。請在設定選擇 1、2 或 3。`,
+  );
+}
+
+function customsClearanceFor(
+  taxType: "1" | "2" | "3" | "9",
+  settings: ShopInvoiceMappingSettings,
+): "" | "1" | "2" {
+  if (taxType !== "2") return "";
+  const flag = settings.defaultCustomsClearance ?? "";
+  if (flag !== "1" && flag !== "2") {
+    throw new OrderInvoiceValidationError(
+      "MISSING_CUSTOMS_CLEARANCE",
+      "零稅率必須設定報關標記：1 非經海關出口，或 2 經海關出口。",
+    );
+  }
+  return flag;
+}
+
+interface RawTaxLine {
+  title: string;
+  count: number;
+  targetLineTotal: number;
+  unit?: string;
+  itemTaxType: "1" | "2" | "3";
+}
+
+function applyMixedTax(params: {
+  settings: ShopInvoiceMappingSettings;
+  category: "B2B" | "B2C";
+  totalAmt: number;
+  rawItems: RawTaxLine[];
+  orderName: string;
+}): {
+  items: EzPayLineItemEntry[];
+  amt: number;
+  taxAmt: number;
+  totalAmt: number;
+  amtSales: number;
+  amtZero: number;
+  amtFree: number;
+  customsClearance: "" | "1" | "2";
+  itemTaxType: string;
+} | null {
+  if (!params.settings.mixedTaxEnabled) return null;
+  const positive = params.rawItems.filter(
+    (item) => item.targetLineTotal > 0 && item.count > 0,
+  );
+  const kinds = [...new Set(positive.map((item) => item.itemTaxType))].sort();
+  if (kinds.length < 2) return null;
+  const signature = kinds.join("");
+  if (signature !== "12" && signature !== "13") {
+    throw new OrderInvoiceValidationError(
+      "INVALID_MIXED_TAX",
+      "混合稅只允許應稅＋零稅率，或應稅＋免稅。",
+    );
+  }
+  if (params.category === "B2B") {
+    throw new OrderInvoiceValidationError(
+      "INVALID_MIXED_TAX",
+      "規格註明混合稅（TaxType=9）限 B2C。公司戶訂單不會改以混合稅開立。",
+    );
+  }
+  const customsClearance =
+    signature === "12" ? customsClearanceFor("2", params.settings) : "";
+
+  const natural = positive.reduce((sum, item) => sum + item.targetLineTotal, 0);
+  const scale = natural > 0 ? params.totalAmt / natural : 1;
+  const scaled = positive.map((item) => ({
+    ...item,
+    targetLineTotal: Math.max(0, Math.round(item.targetLineTotal * scale)),
+  }));
+  const scaledSum = scaled.reduce((sum, item) => sum + item.targetLineTotal, 0);
+  const delta = params.totalAmt - scaledSum;
+  if (delta !== 0 && scaled.length > 0) {
+    const taxable = scaled.find((item) => item.itemTaxType === "1") ?? scaled[0];
+    taxable.targetLineTotal = Math.max(0, taxable.targetLineTotal + delta);
+  }
+
+  const items: EzPayLineItemEntry[] = [];
+  for (const kind of ["1", "2", "3"] as const) {
+    const group = scaled.filter((item) => item.itemTaxType === kind);
+    const groupSum = group.reduce((sum, item) => sum + item.targetLineTotal, 0);
+    if (groupSum <= 0) continue;
+    const reconciled = buildReconciledItems(
+      group,
+      groupSum,
+      `訂單 ${params.orderName}`,
+    );
+    for (const entry of reconciled) {
+      items.push({ ...entry, itemTaxType: kind });
+    }
+  }
+
+  const sumOf = (kind: "1" | "2" | "3") =>
+    items.filter((item) => item.itemTaxType === kind).reduce((sum, item) => sum + item.amt, 0);
+  const taxableInclusive = sumOf("1");
+  const taxableSplit = splitTax(taxableInclusive, 5, "A");
+  const amtZero = sumOf("2");
+  const amtFree = sumOf("3");
+  const amt = taxableSplit.amt + amtZero + amtFree;
+  const taxAmt = taxableSplit.tax;
+  return {
+    items,
+    amt,
+    taxAmt,
+    totalAmt: amt + taxAmt,
+    amtSales: taxableSplit.amt,
+    amtZero,
+    amtFree,
+    customsClearance,
+    itemTaxType: items.map((item) => item.itemTaxType).join("|"),
+  };
 }
 
 /**
@@ -448,24 +650,25 @@ export function mapShopifyOrderToEzPayIssue(
     ...overrideAttrs,
   };
 
-  const totalAmt = Math.max(0, Math.round(order.totalPrice));
-  const taxType =
-    settings.defaultTaxType === "2" || settings.defaultTaxType === "3"
-      ? settings.defaultTaxType
-      : "1";
+  const totalAmt = invoiceTotal(order, settings);
+  const taxType = strictShopTaxType(settings.defaultTaxType);
   const taxRate = taxType === "1" ? settings.defaultTaxRate || 5 : 0;
-
-  let amt = totalAmt;
-  let taxAmt = 0;
-  if (taxType === "1" && taxRate > 0) {
-    amt = Math.round(totalAmt / (1 + taxRate / 100));
-    taxAmt = totalAmt - amt;
-  }
+  let customsClearance: "" | "1" | "2" = customsClearanceFor(taxType, settings);
+  const split = splitTax(totalAmt, taxRate, "A");
+  let amt = split.amt;
+  let taxAmt = split.tax;
+  let amtSales: number | undefined;
+  let amtZero: number | undefined;
+  let amtFree: number | undefined;
+  let itemTaxTypeJoined = "";
 
   // Determine B2B vs B2C and strictly validate explicit customer selections
   let category: "B2B" | "B2C" = "B2C";
   let buyerUbn = "";
-  let buyerName = (parsedAttrs.buyerName || order.customerName || "消費者").trim();
+  let buyerName = cleanText(parsedAttrs.buyerName || order.customerName || "消費者");
+  const contactEmail = order.email.trim();
+  const emailOverLimit = Array.from(contactEmail).length > 50;
+  const usableEmail = emailOverLimit ? "" : contactEmail;
   let carrierType: "" | "0" | "1" | "2" = "";
   let carrierNum = "";
   let loveCode = "";
@@ -492,7 +695,7 @@ let kioskPrintFlag: "" | "1" = "";
 
     category = "B2B";
     buyerUbn = ubnCheck.normalized;
-    buyerName = Array.from(parsedAttrs.buyerName.trim()).slice(0, 60).join("");
+    buyerName = cleanText(parsedAttrs.buyerName, 60);
     // ezPay B2B rules: PrintFlag must be Y; CarrierType / LoveCode must be empty
     printFlag = "Y";
     carrierType = "";
@@ -500,7 +703,7 @@ let kioskPrintFlag: "" | "1" = "";
     loveCode = "";
   } else {
     category = "B2C";
-    buyerName = Array.from(buyerName).slice(0, 30).join("");
+    buyerName = cleanText(buyerName, 30);
 
     if (parsedAttrs.invoiceType === "donate") {
       const loveCheck = validateLoveCodeFormat(parsedAttrs.loveCode);
@@ -536,9 +739,9 @@ let kioskPrintFlag: "" | "1" = "";
       printFlag = "N";
     } else if (parsedAttrs.carrierType === "2") {
       // ezPay CarrierType=2 requires a valid BuyerEmail; if order has no email (e.g. phone-only checkout), fall back to paper invoice instead of fabricating a fake email
-      if (order.email) {
+      if (usableEmail) {
         carrierType = "2";
-        carrierNum = (parsedAttrs.carrierNum || order.email).trim().slice(0, 50);
+        carrierNum = (parsedAttrs.carrierNum || usableEmail).trim();
         printFlag = "N";
       } else {
         printFlag = "Y";
@@ -549,9 +752,9 @@ let kioskPrintFlag: "" | "1" = "";
     if (!loveCode && !carrierType && printFlag !== "Y") {
       if (parsedAttrs.printFlag === "Y" || settings.defaultB2cCarrierMode === "print") {
         printFlag = "Y";
-      } else if (order.email) {
+      } else if (usableEmail) {
         carrierType = "2";
-        carrierNum = order.email.slice(0, 50);
+        carrierNum = usableEmail;
         printFlag = "N";
       } else {
         printFlag = "Y";
@@ -559,16 +762,21 @@ let kioskPrintFlag: "" | "1" = "";
     }
   }
 
-  const buyerEmail = order.email.trim();
+  if (emailOverLimit && !loveCode) {
+    carrierType = "";
+    carrierNum = "";
+    printFlag = "Y";
+  }
+  const buyerEmail = usableEmail;
 
-  // Build item list (B2C uses tax-inclusive prices summing to TotalAmt; B2B uses tax-exclusive summing to Amt)
-  const rawItems: Array<{ title: string; count: number; targetLineTotal: number; unit?: string }> =
-    order.lineItems.map((li) => ({
-      title: li.title,
-      count: li.quantity,
-      targetLineTotal: Math.max(0, Math.round(li.unitPrice * li.quantity - li.totalDiscount)),
-      unit: "件",
-    }));
+  const fallbackItemTax = taxType === "2" || taxType === "3" ? taxType : "1";
+  const rawItems: RawTaxLine[] = order.lineItems.map((li) => ({
+    title: itemDisplayTitle(li.title, li.variantTitle),
+    count: li.quantity,
+    targetLineTotal: Math.max(0, Math.round(li.unitPrice * li.quantity - li.totalDiscount)),
+    unit: "件",
+    itemTaxType: li.itemTaxType ?? fallbackItemTax,
+  }));
 
   if (order.totalShippingPrice > 0) {
     rawItems.push({
@@ -576,15 +784,34 @@ let kioskPrintFlag: "" | "1" = "";
       count: 1,
       targetLineTotal: Math.round(order.totalShippingPrice),
       unit: "式",
+      itemTaxType: fallbackItemTax,
     });
   }
 
-  const targetItemSum = category === "B2B" ? amt : totalAmt;
-  const items = buildReconciledItems(
+  const mixed = applyMixedTax({
+    settings,
+    category,
+    totalAmt,
     rawItems,
-    targetItemSum,
-    `訂單 ${order.orderName}`,
-  );
+    orderName: order.orderName,
+  });
+  let items: EzPayLineItemEntry[];
+  if (mixed) {
+    items = mixed.items;
+    amt = mixed.amt;
+    taxAmt = mixed.taxAmt;
+    amtSales = mixed.amtSales;
+    amtZero = mixed.amtZero;
+    amtFree = mixed.amtFree;
+    customsClearance = mixed.customsClearance;
+    itemTaxTypeJoined = mixed.itemTaxType;
+  } else {
+    const targetItemSum = category === "B2B" ? amt : totalAmt;
+    items = buildReconciledItems(rawItems, targetItemSum, `訂單 ${order.orderName}`);
+  }
+  const resolvedTaxType = mixed ? "9" : taxType;
+  const resolvedTaxRate = mixed ? 5 : taxRate;
+  const resolvedTotal = mixed ? mixed.totalAmt : totalAmt;
 
   let status: "0" | "1" | "3" = "1";
   let createStatusTime = "";
@@ -595,6 +822,7 @@ let kioskPrintFlag: "" | "1" = "";
     createStatusTime = addDaysTaiwanYyyyMmDd(nowDate, settings.scheduleDays || 7);
   }
 
+  const emailNote = emailOverLimit ? "聯絡信箱超過50字改紙本" : "";
   return {
     merchantOrderNo: sanitizeMerchantOrderNo(merchantOrderNo),
     status,
@@ -602,24 +830,29 @@ let kioskPrintFlag: "" | "1" = "";
     category,
     buyerName,
     buyerUbn,
-    buyerAddress: Array.from(order.billingAddress).slice(0, 100).join(""),
-    buyerEmail: buyerEmail.slice(0, 50),
+    buyerAddress: cleanText(order.billingAddress, 100),
+    buyerEmail,
     carrierType,
     carrierNum,
     loveCode,
     printFlag,
     kioskPrintFlag,
-    taxType,
-    taxRate,
+    taxType: resolvedTaxType,
+    taxRate: resolvedTaxRate,
+    customsClearance,
     amt,
+    amtSales,
+    amtZero,
+    amtFree,
     taxAmt,
-    totalAmt,
+    totalAmt: resolvedTotal,
     itemName: items.map((i) => i.name).join("|"),
     itemCount: items.map((i) => String(i.count)).join("|"),
     itemUnit: items.map((i) => i.unit).join("|"),
     itemPrice: items.map((i) => String(i.price)).join("|"),
     itemAmt: items.map((i) => String(i.amt)).join("|"),
-    comment: `Shopify ${order.orderName}`.slice(0, 200),
+    itemTaxType: itemTaxTypeJoined || undefined,
+    comment: cleanText(`Shopify ${order.orderName} ${emailNote}`, 200),
   };
 }
 
@@ -646,11 +879,13 @@ export function buildAllowanceInput(params: {
     const effectiveTaxType = params.taxType ?? "1";
     const effectiveTaxRate =
       effectiveTaxType === "1" ? (params.taxRate ?? 5) : 0;
-    const untaxed =
-      effectiveTaxRate > 0
-        ? Math.round(totalAmt / (1 + effectiveTaxRate / 100))
-        : totalAmt;
-    const taxAmt = totalAmt - untaxed;
+    const split = splitTax(
+      totalAmt,
+      effectiveTaxRate,
+      "A" satisfies TaxSplitStrategy,
+    );
+    const untaxed = split.amt;
+    const taxAmt = split.tax;
     return {
       invoiceNo: params.invoiceNumber,
       merchantOrderNo: params.merchantOrderNo,
