@@ -1,5 +1,9 @@
 import type { ActionFunctionArgs } from "react-router";
-import { handleOrderCancelledInvoice } from "~/services/invoice-workflow.server";
+import {
+  handleOrderCancelledInvoice,
+  InvoiceIssueBusyError,
+  invoiceIssueNeedsWebhookRetry,
+} from "~/services/invoice-workflow.server";
 import { extractNumericShopifyId } from "~/services/order-mapper";
 import {
   getDecryptedEzPayConfig,
@@ -33,12 +37,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const orderId = extractNumericShopifyId(
         String((payload as Record<string, unknown>).id ?? ""),
       );
-      await handleOrderCancelledInvoice({
-        shop,
-        admin,
-        shopifyOrderId: orderId,
-        reason: "訂單取消",
-      });
+      try {
+        const record = await handleOrderCancelledInvoice({
+          shop,
+          admin,
+          shopifyOrderId: orderId,
+          reason: "訂單取消",
+        });
+        if (record && invoiceIssueNeedsWebhookRetry(record)) {
+          return { retryable: true };
+        }
+      } catch (err) {
+        if (err instanceof InvoiceIssueBusyError) {
+          return { retryable: true };
+        }
+        throw err;
+      }
     },
   );
 

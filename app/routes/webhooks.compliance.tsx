@@ -17,7 +17,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             shop,
             buyerEmail: email,
             category: "B2C",
-            status: { in: ["PENDING", "WAITING_TRIGGER", "FAILED", "CANCELLED"] },
+            status: {
+              in: [
+                "PENDING",
+                "PENDING_CONFIRMATION",
+                "WAITING_TRIGGER",
+                "FAILED",
+                "CANCELLED",
+              ],
+            },
           },
           data: {
             buyerName: "[REDACTED]",

@@ -307,4 +307,43 @@ describe("EzPayClient", () => {
     expect(bdvRes.status).toBe("CHECKCODE_MISMATCH");
     expect(bdvRes.result).toBeNull();
   });
+
+  it("aborts an ezPay request that exceeds the timeout and records HTTP status", async () => {
+    const hangingFetch: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        const abort = () => {
+          const error = new Error("The operation was aborted");
+          error.name = "AbortError";
+          reject(error);
+        };
+        if (init?.signal?.aborted) {
+          abort();
+          return;
+        }
+        init?.signal?.addEventListener("abort", abort, { once: true });
+      });
+
+    const client = new EzPayClient(TEST_CONFIG, hangingFetch, { timeoutMs: 40 });
+    await expect(
+      client.searchInvoice({
+        searchType: "1",
+        merchantOrderNo: "SH1001",
+        totalAmt: 500,
+      }),
+    ).rejects.toThrow(/timeout after 40ms/);
+
+    const httpFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ Status: "KEY10014", Message: "TimeOut" }),
+        { status: 500 },
+      );
+    const httpClient = new EzPayClient(TEST_CONFIG, httpFetch, { timeoutMs: 1000 });
+    const res = await httpClient.searchInvoice({
+      searchType: "1",
+      merchantOrderNo: "SH1001",
+      totalAmt: 500,
+    });
+    expect(res.httpStatus).toBe(500);
+    expect(res.status).toBe("KEY10014");
+  });
 });

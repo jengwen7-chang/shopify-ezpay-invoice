@@ -57,6 +57,7 @@ See `.env.example`. Semantics that are easy to get wrong:
 - Company invoices are B2B: valid tax id, company name, `PrintFlag=Y`, no carrier, no love code. Item amounts are tax-exclusive and sum to `Amt`; tax is separate.
 - Cancel voids an issued invoice. A refund creates an allowance. If a full refund is processed before the cancel webhook, the invoice can become fully allowed and will not be voided afterwards.
 - Do not invent new ezPay field requirements. If a document is ambiguous, leave the behavior and say so.
+- One Shopify order keeps one ezPay `MerchantOrderNo` (`SH` + order id) for automatic retries. Do not append `_2` / `_3`. A new number (`R2`, `R3`, …) is only for a merchant-confirmed void or cancel reissue. Timeouts, HTTP 5xx, non-JSON, `CHECKCODE_MISMATCH`, `KEY10014`, `NOR10001`, `INV10021`, and `LIB10003` stay on that number and are resolved with `invoice_search` (`INV20006` means it was not issued). The in-process timer is `startInvoiceConfirmScheduler`.
 
 ## Guiding a non-programmer
 

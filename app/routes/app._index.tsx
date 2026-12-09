@@ -20,8 +20,10 @@ import {
   TextField,
 } from "@shopify/polaris";
 import prisma from "~/db.server";
+import { isConfirmationOverdue } from "~/services/invoice-outcome";
 import {
   createAllowanceRecord,
+  InvoiceIssueBusyError,
   issueInvoiceForOrder,
   resendInvoiceNotification,
   syncInvoiceStatus,
@@ -61,11 +63,21 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }),
   ]);
 
-  const counts = await prisma.invoiceRecord.groupBy({
-    by: ["status"],
-    where: { shop: session.shop },
-    _count: { status: true },
-  });
+  const alertSince = new Date(Date.now() - 60 * 60 * 1000);
+  const [counts, confirmationAlertCount] = await Promise.all([
+    prisma.invoiceRecord.groupBy({
+      by: ["status"],
+      where: { shop: session.shop },
+      _count: { status: true },
+    }),
+    prisma.invoiceRecord.count({
+      where: {
+        shop: session.shop,
+        status: { in: ["PENDING_CONFIRMATION", "PENDING"] },
+        updatedAt: { lt: alertSince },
+      },
+    }),
+  ]);
 
   const statMap = Object.fromEntries(
     counts.map((c) => [c.status, c._count.status]),
@@ -83,16 +95,51 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       allowance:
         (statMap.ALLOWANCE_PARTIAL ?? 0) + (statMap.ALLOWANCE_FULL ?? 0),
       failed: statMap.FAILED ?? 0,
+      pendingConfirm:
+        (statMap.PENDING_CONFIRMATION ?? 0) + (statMap.PENDING ?? 0),
     },
+    confirmationAlertCount,
     invoices: allInvoices.map((inv) => ({
       ...inv,
       issuedAt: inv.issuedAt?.toISOString() ?? null,
       voidedAt: inv.voidedAt?.toISOString() ?? null,
       createdAt: inv.createdAt.toISOString(),
       updatedAt: inv.updatedAt.toISOString(),
+      confirmationOverdue:
+        (inv.status === "PENDING_CONFIRMATION" || inv.status === "PENDING") &&
+        isConfirmationOverdue(inv.updatedAt),
     })),
   };
 };
+
+function issueResultMessage(
+  record: {
+    status: string;
+    lastErrorCode: string | null;
+    lastErrorMessage: string | null;
+    invoiceNumber: string | null;
+    merchantOrderNo: string;
+  },
+  orderName: string,
+) {
+  if (record.status === "PENDING_CONFIRMATION" || record.status === "PENDING") {
+    return {
+      ok: false as const,
+      level: "warning" as const,
+      message: `訂單 ${orderName} 的開立結果還不能確定（${record.lastErrorCode ?? "待確認"}）。系統會用同一個商店訂單編號 ${record.merchantOrderNo} 向 ezPay 查詢，不會另開一張。`,
+    };
+  }
+  if (record.status === "FAILED") {
+    return {
+      ok: false as const,
+      message: `開立失敗 (${record.lastErrorCode}): ${record.lastErrorMessage}`,
+    };
+  }
+  return {
+    ok: true as const,
+    message: `訂單 ${orderName} 已處理（狀態：${record.status}，發票號碼：${record.invoiceNumber ?? "待觸發/預約"}，商店訂單編號：${record.merchantOrderNo}）`,
+  };
+}
 
 export const action = async ({ request }: ActionFunctionArgs) => {
   const { admin, session } = await authenticate.admin(request);
@@ -110,46 +157,20 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         return { ok: false, message: `找不到訂單 ID: ${orderId}` };
       }
 
-      const existingActive = await prisma.invoiceRecord.findFirst({
-        where: {
+      try {
+        const record = await issueInvoiceForOrder({
           shop: session.shop,
-          shopifyOrderId: order.shopifyOrderId,
-          status: {
-            in: [
-              "ISSUED",
-              "WAITING_TRIGGER",
-              "SCHEDULED",
-              "ALLOWANCE_PARTIAL",
-              "ALLOWANCE_FULL",
-            ],
-          },
-        },
-        orderBy: { createdAt: "desc" },
-      });
-
-      if (existingActive) {
-        return {
-          ok: false,
-          message: `訂單 ${order.orderName} 已有有效發票紀錄（狀態：${existingActive.status}，號碼：${existingActive.invoiceNumber ?? "待觸發/預約"}），為避免重複開立已攔截。`,
-        };
+          admin,
+          order,
+          mode: "auto",
+        });
+        return issueResultMessage(record, order.orderName);
+      } catch (err) {
+        if (err instanceof InvoiceIssueBusyError) {
+          return { ok: false, level: "warning" as const, message: err.message };
+        }
+        throw err;
       }
-
-      const record = await issueInvoiceForOrder({
-        shop: session.shop,
-        admin,
-        order,
-        forceRetry: false,
-      });
-      if (record.status === "FAILED") {
-        return {
-          ok: false,
-          message: `開立失敗 (${record.lastErrorCode}): ${record.lastErrorMessage}`,
-        };
-      }
-      return {
-        ok: true,
-        message: `訂單 ${order.orderName} 已處理（狀態：${record.status}，發票號碼：${record.invoiceNumber ?? "待觸發/預約"}）`,
-      };
     }
 
     if (intent === "touch_issue") {
@@ -221,51 +242,66 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         : { ok: false, message: `通知補發失敗 (${res.status}): ${res.errorDescription ?? res.message}` };
     }
 
-    if (intent === "retry_issue") {
+    if (intent === "confirm_issue" || intent === "retry_issue") {
       const id = String(formData.get("invoiceRecordId") ?? "");
       const existing = await prisma.invoiceRecord.findFirstOrThrow({
         where: { id, shop: session.shop },
       });
-      if (!["FAILED", "VOIDED", "CANCELLED"].includes(existing.status)) {
+      if (!["FAILED", "PENDING_CONFIRMATION", "PENDING"].includes(existing.status)) {
         return {
           ok: false,
-          message: `此紀錄目前狀態為 ${existing.status}，不可執行重新開立`,
-        };
-      }
-      const activeSibling = await prisma.invoiceRecord.findFirst({
-        where: {
-          shop: session.shop,
-          shopifyOrderId: existing.shopifyOrderId,
-          status: {
-            in: [
-              "ISSUED",
-              "WAITING_TRIGGER",
-              "SCHEDULED",
-              "ALLOWANCE_PARTIAL",
-              "ALLOWANCE_FULL",
-            ],
-          },
-        },
-      });
-      if (activeSibling) {
-        return {
-          ok: false,
-          message: `同訂單已有有效發票（${activeSibling.invoiceNumber ?? activeSibling.status}），不可重複開立`,
+          message: `此紀錄目前狀態為 ${existing.status}。失敗或待確認請用原編號再查；已作廢才可以換新編號重開。`,
         };
       }
       const order = await fetchShopifyOrderById(admin, existing.shopifyOrderId);
       if (!order) {
         return { ok: false, message: "找不到對應的 Shopify 訂單" };
       }
-      const rec = await issueInvoiceForOrder({
-        shop: session.shop,
-        admin,
-        order,
-        forceRetry: true,
+      try {
+        const rec = await issueInvoiceForOrder({
+          shop: session.shop,
+          admin,
+          order,
+          mode: "retry-same",
+        });
+        return issueResultMessage(rec, order.orderName);
+      } catch (err) {
+        if (err instanceof InvoiceIssueBusyError) {
+          return { ok: false, level: "warning" as const, message: err.message };
+        }
+        throw err;
+      }
+    }
+
+    if (intent === "reissue_voided") {
+      const id = String(formData.get("invoiceRecordId") ?? "");
+      const existing = await prisma.invoiceRecord.findFirstOrThrow({
+        where: { id, shop: session.shop },
       });
-      return rec.status === "FAILED"
-        ? { ok: false, message: `重試開立失敗 (${rec.lastErrorCode}): ${rec.lastErrorMessage}` }
-        : { ok: true, message: `重試開立成功：${rec.invoiceNumber ?? rec.status}` };
+      if (!["VOIDED", "CANCELLED"].includes(existing.status)) {
+        return {
+          ok: false,
+          message: "只有已作廢或已取消的發票可以換新的商店訂單編號重開。",
+        };
+      }
+      const order = await fetchShopifyOrderById(admin, existing.shopifyOrderId);
+      if (!order) {
+        return { ok: false, message: "找不到對應的 Shopify 訂單" };
+      }
+      try {
+        const rec = await issueInvoiceForOrder({
+          shop: session.shop,
+          admin,
+          order,
+          mode: "reissue-voided",
+        });
+        return issueResultMessage(rec, order.orderName);
+      } catch (err) {
+        if (err instanceof InvoiceIssueBusyError) {
+          return { ok: false, level: "warning" as const, message: err.message };
+        }
+        throw err;
+      }
     }
 
     return { ok: false, message: "未知的操作" };
@@ -297,6 +333,10 @@ function statusBadge(status: string) {
       return <Badge tone="warning">全額折讓</Badge>;
     case "FAILED":
       return <Badge tone="critical">開立失敗</Badge>;
+    case "PENDING":
+      return <Badge tone="attention">開立中</Badge>;
+    case "PENDING_CONFIRMATION":
+      return <Badge tone="warning">待向 ezPay 確認</Badge>;
     default:
       return <Badge>{status}</Badge>;
   }
@@ -354,14 +394,43 @@ export default function InvoicesDashboard() {
 
         {actionData && (
           <Banner
-            tone={actionData.ok ? "success" : "critical"}
-            title={actionData.ok ? "操作完成" : "操作失敗"}
+            tone={
+              "level" in actionData && actionData.level === "warning"
+                ? "warning"
+                : actionData.ok
+                  ? "success"
+                  : "critical"
+            }
+            title={
+              "level" in actionData && actionData.level === "warning"
+                ? "請稍後再確認"
+                : actionData.ok
+                  ? "操作完成"
+                  : "操作失敗"
+            }
           >
             <p>{actionData.message}</p>
           </Banner>
         )}
 
-        <InlineGrid columns={{ xs: 2, sm: 5 }} gap="300">
+        {data.confirmationAlertCount > 0 && (
+          <Banner
+            title="有發票超過 1 小時仍待向 ezPay 確認"
+            tone="warning"
+            action={{
+              content: "查看待確認",
+              url: "/app?status=PENDING_CONFIRMATION",
+            }}
+          >
+            <p>
+              {data.confirmationAlertCount}{" "}
+              筆訂單先前開立時連線異常，還不能確定 ezPay 有沒有開出發票。請不要改單號重開。可按該列的「向
+              ezPay 確認後重試」，或等系統每隔幾分鐘用原來的商店訂單編號自動查詢。
+            </p>
+          </Banner>
+        )}
+
+        <InlineGrid columns={{ xs: 2, sm: 3, lg: 6 }} gap="300">
           <Card>
             <BlockStack gap="100">
               <Text as="span" variant="bodySm" tone="subdued">
@@ -399,6 +468,20 @@ export default function InvoicesDashboard() {
               </Text>
               <Text as="p" variant="headingLg">
                 {data.stats.voided}
+              </Text>
+            </BlockStack>
+          </Card>
+          <Card>
+            <BlockStack gap="100">
+              <Text as="span" variant="bodySm" tone="subdued">
+                待確認
+              </Text>
+              <Text
+                as="p"
+                variant="headingLg"
+                tone={data.stats.pendingConfirm > 0 ? "caution" : undefined}
+              >
+                {data.stats.pendingConfirm}
               </Text>
             </BlockStack>
           </Card>
@@ -477,6 +560,8 @@ export default function InvoicesDashboard() {
                             label: "待手動取消預約",
                             value: "CANCEL_PENDING_MANUAL",
                           },
+                          { label: "待向 ezPay 確認", value: "PENDING_CONFIRMATION" },
+                          { label: "開立中", value: "PENDING" },
                           { label: "開立失敗", value: "FAILED" },
                         ]}
                       />
@@ -546,6 +631,11 @@ export default function InvoicesDashboard() {
                     <IndexTable.Cell>
                       <BlockStack gap="050">
                         {statusBadge(inv.status)}
+                        {inv.confirmationOverdue && (
+                          <Text as="span" variant="bodySm" tone="critical">
+                            已超過 1 小時尚未確認
+                          </Text>
+                        )}
                         {inv.lastErrorMessage && (
                           <Text as="span" variant="bodySm" tone="critical">
                             {inv.lastErrorCode}: {inv.lastErrorMessage}
@@ -642,13 +732,13 @@ export default function InvoicesDashboard() {
                         )}
 
                         {(inv.status === "FAILED" ||
-                          inv.status === "VOIDED" ||
-                          inv.status === "CANCELLED") && (
+                          inv.status === "PENDING_CONFIRMATION" ||
+                          inv.status === "PENDING") && (
                           <Form method="post">
                             <input
                               type="hidden"
                               name="intent"
-                              value="retry_issue"
+                              value="confirm_issue"
                             />
                             <input
                               type="hidden"
@@ -656,7 +746,25 @@ export default function InvoicesDashboard() {
                               value={inv.id}
                             />
                             <Button submit size="slim">
-                              重新開立
+                              向 ezPay 確認後重試
+                            </Button>
+                          </Form>
+                        )}
+
+                        {(inv.status === "VOIDED" || inv.status === "CANCELLED") && (
+                          <Form method="post">
+                            <input
+                              type="hidden"
+                              name="intent"
+                              value="reissue_voided"
+                            />
+                            <input
+                              type="hidden"
+                              name="invoiceRecordId"
+                              value={inv.id}
+                            />
+                            <Button submit size="slim">
+                              作廢後重開
                             </Button>
                           </Form>
                         )}
